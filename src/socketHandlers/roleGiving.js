@@ -24,26 +24,29 @@ const int = value => (isInt(value) ? value : null);
 // transaction and everyone is told once it is saved.
 //
 // change(tx, who, data) works out { error } before it writes anything, or
-// { reply, audit, lost }: lost are codes of channels the change took away.
+// { reply, audit, lost }: lost are codes of channels the change took away,
+// and without an audit nothing is logged. unchanged: there is nothing to
+// show or log. own: the change is about the person making it.
 // ctx.showRoleChange(userId, lost) updates the person's devices and the
 // member lists. ctx.roleChanges, shared by every socket on PostgreSQL, keeps
 // what is sent about one person in the order it was saved.
 function roleChanges(socket, ctx, on) {
   const { db } = ctx;
   const pg = db.kind === 'postgres';
-  return function action(event, failure, change) {
+  return function action(event, failure, change, { own = false } = {}) {
     on(event, (data, callback) => {
       const cb = typeof callback === 'function' ? callback : () => {};
       if (!data || typeof data !== 'object') return cb({ error: 'Invalid request' });
-      const userId = int(data.userId);
+      const userId = own ? socket.user.id : int(data.userId);
       const run = () => deliverSteps(db, function* (tx) {
         const people = yield giving.peopleForChange(tx, socket.user.id, userId);
         const me = people.find(p => p.id === socket.user.id);
         const target = people.find(p => p.id === userId);
         const perms = pg ? createPermissions(tx) : ctx;
         const actor = { ...socket.user, isAdmin: pg ? !!me?.is_admin : socket.user.isAdmin };
-        const { error, reply, audit, lost = [] } = yield* change(tx, { actor, perms, userId, target }, data);
+        const { error, reply, audit, unchanged, lost = [] } = yield* change(tx, { actor, perms, userId, target }, data);
         if (error) return () => cb({ error });
+        if (unchanged) return () => cb({ success: true, ...reply });
         const closed = target?.is_admin ? [] : [...lost, ...(yield* giving.settleChannels(tx, perms, userId))];
         return async () => {
           // SQLite must not wait here: everything goes out in this turn.
@@ -54,7 +57,7 @@ function roleChanges(socket, ctx, on) {
             // Saved all the same; a reconnect shows it.
             console.error(event + ' could not update the devices:', err);
           }
-          const audited = ctx.logAudit?.({ actor: socket.user, target_type: 'user', target_id: userId, target_name: target?.name || null, ...audit });
+          const audited = audit && ctx.logAudit?.({ actor: socket.user, target_type: 'user', target_id: userId, target_name: target?.name || null, ...audit });
           if (pg) await audited;
           cb({ success: true, ...reply });
         };

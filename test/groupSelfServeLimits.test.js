@@ -12,17 +12,18 @@ const Database = require('better-sqlite3');
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 
 test('guests and bots are refused before any group is looked up', () => {
-  const src = read('src/socketHandlers/roles.js');
-  const handler = src.slice(src.indexOf("socket.on('update-groups'"));
-  const refusal = handler.indexOf('if (!maySelfAssign(socket.user))');
-  assert.ok(refusal > 0 && refusal < handler.indexOf('SELECT'), 'the refusal comes before the first query');
-  assert.match(src, /const maySelfAssign = [^\n]*isGuest[^\n]*botAccount/);
+  const src = read('src/socketHandlers/roleGroups.js');
+  const handler = src.slice(src.indexOf("action('update-groups'"));
+  const refusal = handler.indexOf('if (!me || me.is_guest || me.is_bot) return { error');
+  assert.ok(refusal > 0 && refusal < handler.indexOf('FROM roles'), 'the refusal comes before the first look at a group');
+  // Role menus have the same rule.
+  assert.match(read('src/socketHandlers/roles.js'), /const maySelfAssign = [^\n]*isGuest[^\n]*botAccount/);
 });
 
 test('only the admin sets how much a role may upload', () => {
-  const src = read('src/socketHandlers/roles.js');
-  assert.match(src, /const maxUploadMb = socket\.user\.isAdmin && isInt\(data\.maxUploadMb\)/);
-  assert.match(src, /if \(data\.maxUploadMb !== undefined && socket\.user\.isAdmin\)/);
+  const src = read('src/socketHandlers/roleEditing.js');
+  assert.match(src, /const maxUploadMb = actor\.isAdmin \? uploadCap\(data\.maxUploadMb\) : null/);
+  assert.match(src, /if \(data\.maxUploadMb !== undefined && actor\.isAdmin\)/);
 });
 
 test('a group does not shield an account from bulk remove, a real role does', () => {

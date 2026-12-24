@@ -127,6 +127,24 @@ function* settleChannels(db, perms, userId) {
   return lost;
 }
 
+// The same after a change to the roles themselves: `gates` are the channels
+// whose required roles changed, `viewers` the people who may have lost View
+// all channels. Returns the codes of the channels each person lost.
+function* settleEveryone(db, perms, { gates = [], viewers = [] }) {
+  const lost = new Map();
+  const add = (userId, codes) => { if (codes.length) lost.set(userId, [...(lost.get(userId) || []), ...codes]); };
+  for (const userId of viewers) add(userId, yield* dropSeeAll(db, perms, userId));
+  if (!gates.length) return lost;
+  for (const row of yield* gateMembershipSteps(db, perms.roleGateAllows)) if (!row.joined) add(row.userId, [row.code]);
+  // Added by hand, they stay members, but the channel is closed to them.
+  for (const ch of gates) {
+    const members = yield db.prepare(`SELECT u.id FROM channel_members m JOIN users u ON u.id = m.user_id
+      WHERE m.channel_id = ? AND COALESCE(u.is_admin, 0) = 0`).all(ch.id);
+    for (const { id } of members) if (!(yield perms.roleGateAllows(id, ch))) add(id, [ch.code]);
+  }
+  return lost;
+}
+
 const inScope = channelId => (channelId === null ? 'channel_id IS NULL' : 'channel_id = ?');
 const held = (userId, roleId, channelId) => (channelId === null ? [userId, roleId] : [userId, roleId, channelId]);
 
@@ -157,5 +175,5 @@ function* saveExceptions(db, userId, roleId, channelId, rolePerms, wanted) {
 
 module.exports = {
   peopleForChange, primaryServerRole, highestRole, rolePermissions, permissionFilter, roleGrantRefusal, linkedChannels, dropSeeAll,
-  settleChannels, holdsRole, dropRole, dropExceptions, addException, saveRole, saveExceptions,
+  settleChannels, settleEveryone, holdsRole, dropRole, dropExceptions, addException, saveRole, saveExceptions,
 };

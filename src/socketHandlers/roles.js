@@ -3,11 +3,13 @@
 const bcrypt = require('bcryptjs');
 const OTPAuth = require('otpauth');
 const { isString, isInt, VALID_ROLE_PERMS, roleMenuContent } = require('./helpers');
-const { seedDefaultRoles, createAdminRole, grantAdminRole } = require('../roleDefaults');
+const { grantAdminRole } = require('../roleDefaults');
 const createRoleRefresh = require('./roleRefresh');
-const { registerRoleViews, rolesWithPermissions } = require('./roleViews');
+const { registerRoleViews } = require('./roleViews');
 const { reachableChannel } = require('./channelAccess');
 const registerRoleGiving = require('./roleGiving');
+const registerRoleEditing = require('./roleEditing');
+const registerRoleGroups = require('./roleGroups');
 const giving = require('../db/roleGiving');
 const { runSync } = require('../db/transactionSteps');
 const picks = require('../roleMenuPicks');
@@ -17,15 +19,11 @@ module.exports = function register(socket, ctx) {
   const {
     io, db, state, userHasPermission, getUserEffectiveLevel,
     getUserPermissions, getUserGlobalPermissions, getUserRoles,
-    emitOnlineUsers, broadcastChannelLists, getEnrichedChannels,
+    emitOnlineUsers, getEnrichedChannels,
     transferAdminRef, HAVEN_VERSION, logAudit
   } = ctx;
   const { channelUsers } = state;
   const _audit = (typeof logAudit === 'function') ? logAudit : () => {};
-
-  // A role color is a short hex code (#abc or #aabbcc); anything else is
-  // stored as no color.
-  const safeRoleColor = (c) => (isString(c, 4, 7) && /^#[0-9a-fA-F]{3,6}$/.test(c)) ? c : null;
 
   // ── Helper: apply role-linked channel access ────────────
   function applyRoleChannelAccess(roleId, userId, direction) {
@@ -47,7 +45,7 @@ module.exports = function register(socket, ctx) {
 
   // Live refresh for people whose roles changed (roleRefresh.js). Made once
   // in index.js; a handler set up on its own (tests) makes its own.
-  const { roleGrantsSeeAll, pushChannelList, syncSeeAllMemberships, pushUserRoleState, refreshRoleHolders } = ctx.roleRefresh || createRoleRefresh(ctx);
+  const { roleGrantsSeeAll, pushChannelList, syncSeeAllMemberships, pushUserRoleState } = ctx.roleRefresh || createRoleRefresh(ctx);
 
   // Same, plus a member-list refresh everywhere (role badges/ordering change).
   function refreshUserRoles(userId) {
@@ -202,59 +200,19 @@ module.exports = function register(socket, ctx) {
       details: { roleId, roleName: r ? r.name : null, messageId } });
   }
 
-  // The role/emoji pairs of a menu, checked for this user: known roles only,
-  // no repeats, and nothing at or above the poster's own level. Shared by
-  // posting a menu and editing one (#5644).
-  // Making a role automatic hands it to every new account and member, and
-  // takes the automatic flag off whichever role had it. Someone other than the
-  // admin may do that, and undo it, only with roles they could hand out
-  // themselves, the role being replaced included.
-  function autoRoleRefusal(roleId) {
-    if (socket.user.isAdmin) return null;
-    if (roleId && roleGrantRefusal(roleId)) return 'You can only make a role automatic, or stop it being automatic, if you could give it out yourself';
-    const current = db.prepare('SELECT id FROM roles WHERE auto_assign = 1').get();
-    if (current && current.id !== roleId && roleGrantRefusal(current.id)) {
-      return 'The current automatic role is one you could not give out, so only the admin can replace it';
-    }
-    return null;
-  }
-
   function roleGrantRefusal(roleId, granterId = socket.user.id) {
     return runSync(giving.roleGrantRefusal(db, ctx, roleId, granterId));
   }
   ctx.roleGrantRefusal = (roleId) => roleGrantRefusal(roleId);
-  // Turning on a role's channel link puts every holder into its channels, so
-  // someone other than the admin may only do it when they can reach each of
-  // them. Any error refuses.
-  function linkRefusal(roleId) {
-    if (socket.user.isAdmin) return null;
-    try {
-      const rows = db.prepare('SELECT channel_id FROM role_channel_access WHERE role_id = ? AND grant_on_promote = 1').all(roleId);
-      for (const r of rows) {
-        const ch = reachableChannel(ctx, socket.user, r.channel_id);
-        if (!ch || ch.is_dm) return 'This role opens channels you are not in';
-      }
-      return null;
-    } catch (err) {
-      console.warn('[roles] link check failed, refusing:', err.message);
-      return 'Could not check this role\'s channels';
-    }
-  }
-  // The highest level anyone holds a role at, per-person custom levels
-  // included. Editing or deleting the role changes things for that person.
-  function roleTopHolderLevel(roleId) {
-    const row = db.prepare(`
-      SELECT MAX(COALESCE(ur.custom_level, r.level)) AS top
-      FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.role_id = ?
-    `).get(roleId);
-    return row && row.top != null ? row.top : -1;
-  }
 
   // What a menu stores: its roles, and its pick limit when it has one.
   function menuData(entries, maxPicks) {
     const limit = picks.cleanMaxPicks(maxPicks, entries.length);
     return { roles: entries.map(e => ({ roleId: e.roleId, emoji: e.emoji })), ...(limit ? { maxPicks: limit } : {}) };
   }
+  // The role/emoji pairs of a menu, checked for this user: known roles only,
+  // no repeats, and nothing at or above the poster's own level. Shared by
+  // posting a menu and editing one (#5644).
   function roleMenuEntries(raw) {
     const wanted = Array.isArray(raw) ? raw.slice(0, 20) : [];
     const myLevel = socket.user.isAdmin ? 100 : getUserEffectiveLevel(socket.user.id);
@@ -489,312 +447,6 @@ module.exports = function register(socket, ctx) {
 
   registerRoleViews(socket, socket.on.bind(socket), db, ctx);
 
-  // ── Create role ─────────────────────────────────────────
-  socket.on('create-role', (data, callback) => {
-    if (!data || typeof data !== 'object') return;
-    const cb = typeof callback === 'function' ? callback : () => {};
-    if (!socket.user.isAdmin && !userHasPermission(socket.user.id, 'manage_roles')) {
-      return cb({ error: 'Only admins can create roles' });
-    }
-
-    const name = isString(data.name, 1, 30) ? data.name.trim() : '';
-    if (!name) return cb({ error: 'Role name required (1-30 chars)' });
-
-    const level = isInt(data.level) && data.level >= 0 && data.level <= 99 ? data.level : 25;
-    const scope = data.scope === 'channel' ? 'channel' : 'server';
-    const color = safeRoleColor(data.color);
-    // Gradient: color is the start, color2 the end. Shimmer only means
-    // something when there is a gradient to move.
-    const color2 = safeRoleColor(data.color2);
-    const shimmer = color2 && data.shimmer ? 1 : 0;
-    const autoAssign = data.autoAssign ? 1 : 0;
-    // The new role is held below the creator's level with only permissions
-    // they have (checked below), so what remains is the role it replaces.
-    if (autoAssign) {
-      const refusal = autoRoleRefusal(null);
-      if (refusal) return cb({ error: refusal });
-    }
-    const transparent = data.transparent ? 1 : 0;
-    const icon = isString(data.icon, 1, 512) && /^\/uploads\//i.test(data.icon) ? data.icon : null;
-    // How much a role may upload is the admin's to set: a role manager could
-    // otherwise raise the limit for a role and hand it out (or, on a group,
-    // let everyone take it).
-    const maxUploadMb = socket.user.isAdmin && isInt(data.maxUploadMb) && data.maxUploadMb >= 1 && data.maxUploadMb <= 102400 ? data.maxUploadMb : null;
-
-    // A non-admin cannot create a role at or above their own level (they'd be
-    // unable to assign it anyway, and it must not sit at/over their rank).
-    if (!socket.user.isAdmin) {
-      const myLevel = getUserEffectiveLevel(socket.user.id);
-      if (level >= myLevel) {
-        return cb({ error: `You can only create roles below your level (${myLevel})` });
-      }
-    }
-
-    try {
-      if (autoAssign) {
-        db.prepare('UPDATE roles SET auto_assign = 0').run();
-      }
-      const result = db.prepare(
-        'INSERT INTO roles (name, level, scope, color, color2, color_shimmer, transparent, auto_assign, icon, max_upload_mb) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      ).run(name, level, scope, color, color2, shimmer, transparent, autoAssign, icon, maxUploadMb);
-
-      const perms = level > 0 && Array.isArray(data.permissions) ? data.permissions : [];
-      const adminOnlyPerms = ['transfer_admin', 'manage_roles', 'manage_server', 'delete_channel', 'view_all_channels'];
-      const insertPerm = db.prepare('INSERT OR IGNORE INTO role_permissions (role_id, permission, allowed) VALUES (?, ?, 1)');
-      perms.forEach(p => {
-        if (!VALID_ROLE_PERMS.includes(p)) return;
-        if (!socket.user.isAdmin && (adminOnlyPerms.includes(p) || !userHasPermission(socket.user.id, p))) return;
-        insertPerm.run(result.lastInsertRowid, p);
-      });
-
-      cb({ success: true, roleId: result.lastInsertRowid });
-      const granted = db.prepare('SELECT permission FROM role_permissions WHERE role_id = ? AND allowed = 1').all(result.lastInsertRowid).map(r => r.permission);
-      _audit({ actor: socket.user, action: 'role_create',
-        target_type: 'role', target_id: result.lastInsertRowid, target_name: name,
-        details: { level, scope, color, color2, shimmer: !!shimmer, autoAssign: !!autoAssign, permissions: granted } });
-    } catch (err) {
-      console.error('Create role error:', err);
-      cb({ error: 'Failed to create role' });
-    }
-  });
-
-  // ── Update role ─────────────────────────────────────────
-  socket.on('update-role', (data, callback) => {
-    if (!data || typeof data !== 'object') return;
-    const cb = typeof callback === 'function' ? callback : () => {};
-    if (!socket.user.isAdmin && !userHasPermission(socket.user.id, 'manage_roles')) {
-      return cb({ error: 'Only admins can edit roles' });
-    }
-
-    const roleId = isInt(data.roleId) ? data.roleId : null;
-    if (!roleId) return;
-
-    const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId);
-    if (!role) return cb({ error: 'Role not found' });
-    const permsBefore = db.prepare('SELECT permission FROM role_permissions WHERE role_id = ? AND allowed = 1').all(roleId).map(r => r.permission);
-    const autoBefore = db.prepare('SELECT name FROM roles WHERE auto_assign = 1 AND id != ?').get(roleId);
-
-    // Role hierarchy: a non-admin may only edit roles strictly below their own
-    // level, and may never raise a role to or above their level. This is the
-    // real guard behind the behaviour that used to happen by accident: editing
-    // a peer or higher role would nuke its permissions and lock the caller out,
-    // while the level change itself still went through. Viewing is unaffected
-    // (get-roles has no such gate). Mirrors assign-role / promote-user.
-    if (!socket.user.isAdmin) {
-      const myLevel = getUserEffectiveLevel(socket.user.id);
-      if (role.level >= myLevel) {
-        return cb({ error: `You can only edit roles below your level (${myLevel})` });
-      }
-      if (isInt(data.level) && data.level >= myLevel) {
-        return cb({ error: `A role's level must stay below your own (${myLevel})` });
-      }
-      if (roleTopHolderLevel(roleId) >= myLevel) {
-        return cb({ error: `Someone holds this role at or above your level (${myLevel})` });
-      }
-      // Level 0 makes a role a group anyone can join, and clears its
-      // permissions. Neither is for someone who could not hand it out.
-      if (data.autoAssign !== undefined && !!data.autoAssign !== !!role.auto_assign) {
-        const refusal = autoRoleRefusal(roleId);
-        if (refusal) return cb({ error: refusal });
-      }
-      if (data.linkChannelAccess && !role.link_channel_access) {
-        const refusal = linkRefusal(roleId);
-        if (refusal) return cb({ error: refusal });
-      }
-      if (isInt(data.level) && data.level === 0 && role.level !== 0) {
-        const refusal = roleGrantRefusal(roleId);
-        if (refusal) return cb({ error: refusal });
-      }
-    }
-    const newLevel = isInt(data.level) && data.level >= 0 && data.level <= 99 ? data.level : role.level;
-    let permissionsChanged = false;
-
-    const updateRoleTx = db.transaction(() => {
-      const updates = [];
-      const values = [];
-
-      if (isString(data.name, 1, 30)) { updates.push('name = ?'); values.push(data.name.trim()); }
-      if (isInt(data.level) && data.level >= 0 && data.level <= 99) { updates.push('level = ?'); values.push(data.level); }
-      if (data.color !== undefined) {
-        updates.push('color = ?'); values.push(safeRoleColor(data.color));
-      }
-      // Clearing the end color turns the gradient off, and its shimmer with it.
-      const color2 = data.color2 !== undefined ? safeRoleColor(data.color2) : undefined;
-      if (color2 !== undefined) {
-        updates.push('color2 = ?'); values.push(color2);
-      }
-      if (color2 === null) {
-        updates.push('color_shimmer = 0');
-      } else if (data.shimmer !== undefined) {
-        updates.push('color_shimmer = ?'); values.push(data.shimmer ? 1 : 0);
-      }
-      if (data.transparent !== undefined) {
-        updates.push('transparent = ?'); values.push(data.transparent ? 1 : 0);
-      }
-      if (data.mentionable !== undefined) {
-        updates.push('mentionable = ?'); values.push(data.mentionable ? 1 : 0);
-      }
-      if (data.showOnProfile !== undefined) {
-        updates.push('show_on_profile = ?'); values.push(data.showOnProfile ? 1 : 0);
-      }
-      if (data.icon !== undefined) {
-        const safeIcon = (isString(data.icon, 1, 512) && /^\/uploads\//i.test(data.icon)) ? data.icon : null;
-        updates.push('icon = ?'); values.push(safeIcon);
-      }
-      if (data.autoAssign !== undefined) {
-        if (data.autoAssign) {
-          db.prepare('UPDATE roles SET auto_assign = 0').run();
-        }
-        updates.push('auto_assign = ?'); values.push(data.autoAssign ? 1 : 0);
-      }
-      if (data.linkChannelAccess !== undefined) {
-        updates.push('link_channel_access = ?'); values.push(data.linkChannelAccess ? 1 : 0);
-      }
-      if (data.maxUploadMb !== undefined && socket.user.isAdmin) {
-        const cap = isInt(data.maxUploadMb) && data.maxUploadMb >= 1 && data.maxUploadMb <= 102400 ? data.maxUploadMb : null;
-        updates.push('max_upload_mb = ?'); values.push(cap);
-      }
-
-      if (updates.length > 0) {
-        values.push(roleId);
-        db.prepare(`UPDATE roles SET ${updates.join(', ')} WHERE id = ?`).run(...values);
-      }
-
-      if (newLevel === 0) {   // Remove all permissions if the new level is 0.
-        const result = db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
-        permissionsChanged = result.changes > 0;
-      }
-      else if (Array.isArray(data.permissions)) {
-        const requested = data.permissions.filter(p => VALID_ROLE_PERMS.includes(p));
-
-        // Resolve the final permission set BEFORE deleting anything. The old
-        // code deleted the role's permissions first and then re-checked each
-        // requested perm with userHasPermission(caller), inside the same
-        // transaction, so the delete was already visible. When a non-admin
-        // edited the very role that granted their own permissions, that source
-        // was gone at check time, so every perm they "no longer had" was
-        // silently dropped, wiping it for every other member of the role too.
-        // We now snapshot the caller's rights up front and preserve any
-        // permission they don't personally control (admin-only perms, or perms
-        // they lack) exactly as the role already had them. A non-admin can
-        // only add or remove perms they actually hold, and never deletes the
-        // rest as a side effect.
-        const currentPerms = db.prepare(
-          'SELECT permission FROM role_permissions WHERE role_id = ? AND allowed = 1'
-        ).all(roleId).map(r => r.permission);
-        let finalPerms;
-        if (socket.user.isAdmin) {
-          finalPerms = requested;
-        } else {
-          const adminOnlyPerms = ['transfer_admin', 'manage_roles', 'manage_server', 'delete_channel', 'view_all_channels'];
-          // Server-wide permissions only: one held in a single channel does not
-          // entitle the editor to put it on a role.
-          const callerPerms = new Set(getUserGlobalPermissions(socket.user.id));
-          const controllable = (p) => !adminOnlyPerms.includes(p) && (callerPerms.has('*') || callerPerms.has(p));
-          const lockedKept = currentPerms.filter(p => !controllable(p));
-          const controlledChosen = requested.filter(p => controllable(p));
-          finalPerms = [...new Set([...lockedKept, ...controlledChosen])];
-        }
-        permissionsChanged = currentPerms.length !== finalPerms.length || currentPerms.some(p => !finalPerms.includes(p));
-
-        db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
-        const insertPerm = db.prepare('INSERT INTO role_permissions (role_id, permission, allowed) VALUES (?, ?, 1)');
-        finalPerms.forEach(p => insertPerm.run(roleId, p));
-      }
-    });
-    updateRoleTx();
-
-    const freshRoles = rolesWithPermissions(db);
-    refreshRoleHolders([roleId]);
-
-    socket.broadcast.except('bot-sockets').emit('roles-updated');
-    cb({ success: true, roles: freshRoles });
-    // The log records what changed, not the whole role.
-    const after = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId);
-    const permsAfter = new Set(db.prepare('SELECT permission FROM role_permissions WHERE role_id = ? AND allowed = 1').all(roleId).map(r => r.permission));
-    const details = {};
-    if (after.name !== role.name) details.name = { from: role.name, to: after.name };
-    if (after.level !== role.level) details.level = { from: role.level, to: after.level };
-    const added = [...permsAfter].filter(p => !permsBefore.includes(p));
-    const removed = permsBefore.filter(p => !permsAfter.has(p));
-    if (added.length) details.added = added;
-    if (removed.length) details.removed = removed;
-    if (!!after.auto_assign !== !!role.auto_assign) {
-      // Only one role is handed to new members, so turning it on here took
-      // it from the role that had it.
-      details.autoAssign = !!after.auto_assign;
-      if (after.auto_assign && autoBefore) details.autoAssignTakenFrom = autoBefore.name;
-    }
-    if (after.color !== role.color || after.color2 !== role.color2) details.color = after.color2 ? `${after.color} → ${after.color2}` : after.color;
-    if (!!after.transparent !== !!role.transparent) details.transparent = !!after.transparent;
-    if (!!after.mentionable !== !!role.mentionable) details.mentionable = !!after.mentionable;
-    if (!!after.show_on_profile !== !!role.show_on_profile) details.showOnProfile = !!after.show_on_profile;
-    if (after.icon !== role.icon) details.icon = after.icon ? 'changed' : 'removed';
-    if (after.link_channel_access !== role.link_channel_access) details.linkChannelAccess = !!after.link_channel_access;
-    if (after.max_upload_mb !== role.max_upload_mb) details.maxUploadMb = after.max_upload_mb;
-    if (Object.keys(details).length) {
-      _audit({ actor: socket.user, action: 'role_update',
-        target_type: 'role', target_id: roleId, target_name: role.name, details });
-    }
-  });
-
-  // ── Delete role ─────────────────────────────────────────
-  socket.on('delete-role', (data, callback) => {
-    if (!data || typeof data !== 'object') return;
-    const cb = typeof callback === 'function' ? callback : () => {};
-    if (!socket.user.isAdmin && !userHasPermission(socket.user.id, 'manage_roles')) {
-      return cb({ error: 'Only admins can delete roles' });
-    }
-
-    const roleId = isInt(data.roleId) ? data.roleId : null;
-    if (!roleId) return;
-    if (!socket.user.isAdmin) {
-      // Same line as editing: a role at or above your level is not yours to
-      // delete (deleting one demotes everyone who holds it).
-      const target = db.prepare('SELECT level FROM roles WHERE id = ?').get(roleId);
-      const myLevel = getUserEffectiveLevel(socket.user.id);
-      if (!target || target.level >= myLevel) return cb({ error: `You can only delete roles below your level (${myLevel})` });
-      if (roleTopHolderLevel(roleId) >= myLevel) return cb({ error: `Someone holds this role at or above your level (${myLevel})` });
-      const refusal = roleGrantRefusal(roleId);
-      if (refusal) return cb({ error: refusal });
-      // Taking the last role off a channel's requirement opens the channel.
-      const gated = db.prepare('SELECT role_gate FROM channels WHERE role_gate IS NOT NULL').all()
-        .some(ch => ctx.parseRoleGate(ch.role_gate)?.roles.includes(roleId));
-      if (gated) return cb({ error: 'A channel requires this role. Change who can open that channel first, or ask the admin' });
-    }
-
-    // Read the holders first: after the delete there is nothing left to ask.
-    const heldBy = db.prepare('SELECT DISTINCT user_id FROM user_roles WHERE role_id = ?').all(roleId);
-    const deletedRole = db.prepare('SELECT name FROM roles WHERE id = ?').get(roleId);
-    const holderNames = db.prepare(`
-      SELECT DISTINCT COALESCE(u.display_name, u.username) AS name FROM user_roles ur JOIN users u ON u.id = ur.user_id WHERE ur.role_id = ?
-    `).all(roleId).map(r => r.name).slice(0, 50);
-    const deletedSeeAll = roleGrantsSeeAll(roleId);
-    db.prepare('DELETE FROM user_roles WHERE role_id = ?').run(roleId);
-    db.prepare('DELETE FROM role_permissions WHERE role_id = ?').run(roleId);
-    db.prepare('DELETE FROM role_channel_access WHERE role_id = ?').run(roleId);
-    db.prepare('DELETE FROM roles WHERE id = ?').run(roleId);
-    // A gate that named this role must stop asking for it.
-    for (const ch of db.prepare('SELECT id, role_gate FROM channels WHERE role_gate IS NOT NULL').all()) {
-      const gate = ctx.parseRoleGate(ch.role_gate);
-      if (!gate || !gate.roles.includes(roleId)) continue;
-      const rest = gate.roles.filter(r => r !== roleId);
-      db.prepare('UPDATE channels SET role_gate = ? WHERE id = ?').run(rest.length ? JSON.stringify({ mode: gate.mode, roles: rest }) : null, ch.id);
-    }
-    // Gates changed, so who is a member through them may have too (#5649).
-    try { ctx.syncRoleGateMemberships(); } catch (err) { console.error('role gate membership sync failed:', err.message); }
-    broadcastChannelLists();
-    if (deletedSeeAll) for (const r of heldBy) syncSeeAllMemberships(r.user_id);
-    // Its holders lost what it granted: they get their new set now, and a
-    // bot streaming the audit log that lost View Audit Log stops.
-    for (const r of heldBy) pushUserRoleState(r.user_id);
-    for (const [code] of channelUsers) { emitOnlineUsers(code); }
-    cb({ success: true });
-    _audit({ actor: socket.user, action: 'role_delete',
-      target_type: 'role', target_id: roleId, target_name: deletedRole ? deletedRole.name : null,
-      details: { holders: holderNames } });
-  });
-
   // Giving and taking roles is in roleGiving.js, exceptions for one person in
   // permExceptions.js. This shows a saved change to the person's devices and
   // the member lists; lost are the channels it closed to them.
@@ -804,264 +456,27 @@ module.exports = function register(socket, ctx) {
     pushChannelList(userId); // back into the rooms that are still theirs
   };
   registerRoleGiving(socket, ctx);
+  registerRoleGroups(socket, ctx);
 
-  // ── Reset roles to default ─────────────────────────────
-  socket.on('reset-roles-to-default', (data, callback) => {
-    const cb = typeof callback === 'function' ? callback : () => {};
-    if (!socket.user.isAdmin) return cb({ error: 'Only admins can reset roles' });
-
-    try {
-      db.exec('DELETE FROM user_role_perms');
-      db.exec('DELETE FROM user_roles');
-      db.exec('DELETE FROM role_permissions');
-      db.exec('DELETE FROM role_channel_access');
-      db.exec('DELETE FROM roles');
-
-      seedDefaultRoles(db);
-      // The Admin role is part of the defaults a new server starts with, so a
-      // reset makes it again and gives it to the admin, rather than leaving
-      // admin_role_id pointing at the role that was just deleted.
-      const adminRoleId = createAdminRole(db);
-      db.prepare("INSERT OR REPLACE INTO server_settings (key, value) VALUES ('admin_role_id', ?)").run(String(adminRoleId));
-      const currentAdmin = db.prepare('SELECT id FROM users WHERE is_admin = 1 LIMIT 1').get();
-      if (currentAdmin) grantAdminRole(db, currentAdmin.id);
-
-      const autoRoles = db.prepare('SELECT id FROM roles WHERE auto_assign = 1 AND scope = ?').all('server');
-      for (const ar of autoRoles) {
-        db.prepare(`
-          INSERT OR IGNORE INTO user_roles (user_id, role_id, channel_id, granted_by)
-          SELECT u.id, ?, NULL, NULL FROM users u
-        `).run(ar.id);
-      }
-
-      for (const [code] of channelUsers) { emitOnlineUsers(code); }
-      // Every role was just torn down and rebuilt, so every connected user's
-      // permission set changed. Push each one their own recomputed state;
-      // the payload-less broadcast below only nudges open role managers.
-      const seen = new Set();
-      for (const [, s] of io.sockets.sockets) {
-        if (s.user && !s.user.isBot && !seen.has(s.user.id)) { seen.add(s.user.id); pushUserRoleState(s.user.id); }
-      }
-      // Bots streaming the audit log, online or not, are checked too.
-      for (const { id } of db.prepare('SELECT id FROM users WHERE is_bot = 1 AND bot_audit_stream = 1').all()) {
-        if (!seen.has(id)) pushUserRoleState(id);
-      }
-      io.except('bot-sockets').emit('roles-updated');
-      cb({ success: true });
-      _audit({ actor: socket.user, action: 'roles_reset' });
-    } catch (err) {
-      cb({ error: 'Failed to reset roles: ' + err.message });
+  // Changes to the roles themselves are in roleEditing.js. This shows a saved
+  // one to the people it is about, or to everyone (null); lost has the codes
+  // of the channels it closed, by person.
+  ctx.showRolesChange = (userIds, lost, { lists = false } = {}) => {
+    let people = userIds;
+    if (!people) {
+      // Bots streaming the audit log are checked too, online or not.
+      const bots = db.prepare('SELECT id FROM users WHERE is_bot = 1 AND bot_audit_stream = 1').all();
+      people = [...[...io.sockets.sockets.values()].filter(s => s.user && !s.user.isBot).map(s => s.user.id), ...bots.map(b => b.id)];
     }
-  });
-
-  // ── Role channel access ─────────────────────────────────
-  socket.on('update-role-channel-access', (data, callback) => {
-    if (!data || typeof data !== 'object') return;
-    const cb = typeof callback === 'function' ? callback : () => {};
-    if (!socket.user.isAdmin && !userHasPermission(socket.user.id, 'manage_roles')) {
-      return cb({ error: 'Only admins can edit role channel access' });
+    for (const [userId, codes] of lost) ctx.liveAccess?.cutOff(userId, codes, 'You no longer have access to this channel');
+    for (const userId of new Set([...people, ...lost.keys()])) {
+      pushUserRoleState(userId);
+      if (lists || lost.has(userId)) pushChannelList(userId);
     }
+    for (const [code] of channelUsers) emitOnlineUsers(code);
+  };
+  registerRoleEditing(socket, ctx);
 
-    const roleId = isInt(data.roleId) ? data.roleId : null;
-    if (!roleId) return cb({ error: 'Invalid role ID' });
-    if (!Array.isArray(data.access)) return cb({ error: 'Invalid access data' });
-    // Channel access decides which channels a role's holders are put in, so
-    // it follows the role hierarchy, never names a DM, and for anyone but an
-    // admin only names channels the editor is in themselves. Otherwise it was
-    // a way into private channels, and into other people's DMs.
-    if (!socket.user.isAdmin) {
-      const target = db.prepare('SELECT level FROM roles WHERE id = ?').get(roleId);
-      const myLevel = getUserEffectiveLevel(socket.user.id);
-      if (!target || target.level >= myLevel) return cb({ error: `You can only edit roles below your level (${myLevel})` });
-      if (roleTopHolderLevel(roleId) >= myLevel) return cb({ error: `Someone holds this role at or above your level (${myLevel})` });
-    }
-    const accessChannelOk = (chId) => {
-      const ch = db.prepare('SELECT id, is_dm FROM channels WHERE id = ?').get(chId);
-      if (!ch || ch.is_dm) return false;
-      return !!reachableChannel(ctx, socket.user, chId);
-    };
-
-    try {
-      const txn = db.transaction(() => {
-        db.prepare('DELETE FROM role_channel_access WHERE role_id = ?').run(roleId);
-        const ins = db.prepare('INSERT INTO role_channel_access (role_id, channel_id, grant_on_promote, revoke_on_demote) VALUES (?, ?, ?, ?)');
-        data.access.slice(0, 500).forEach(a => {
-          const chId = isInt(a.channelId) ? a.channelId : null;
-          if (!chId || !accessChannelOk(chId)) return;
-          const grant = a.grant ? 1 : 0;
-          const revoke = a.revoke ? 1 : 0;
-          if (grant || revoke) ins.run(roleId, chId, grant, revoke);
-        });
-        if (data.linkEnabled !== undefined) {
-          // Checked against the rows just written, inside the transaction, so
-          // a refusal leaves everything as it was.
-          if (data.linkEnabled && !socket.user.isAdmin) {
-            const refusal = linkRefusal(roleId);
-            if (refusal) throw Object.assign(new Error(refusal), { refusal });
-          }
-          db.prepare('UPDATE roles SET link_channel_access = ? WHERE id = ?').run(data.linkEnabled ? 1 : 0, roleId);
-        }
-      });
-      try {
-        txn();
-      } catch (err) {
-        if (err.refusal) return cb({ error: err.refusal });
-        throw err;
-      }
-      cb({ success: true });
-      const access = db.prepare(`
-        SELECT c.name, rca.grant_on_promote AS g, rca.revoke_on_demote AS r
-        FROM role_channel_access rca JOIN channels c ON c.id = rca.channel_id WHERE rca.role_id = ?
-      `).all(roleId);
-      const roleRow = db.prepare('SELECT name, link_channel_access FROM roles WHERE id = ?').get(roleId);
-      _audit({ actor: socket.user, action: 'role_channel_access',
-        target_type: 'role', target_id: roleId, target_name: roleRow ? roleRow.name : null,
-        details: {
-          grants: access.filter(a => a.g).map(a => a.name),
-          revokes: access.filter(a => a.r).map(a => a.name),
-          linked: roleRow ? !!roleRow.link_channel_access : undefined,
-        } });
-    } catch (err) {
-      console.error('Update role channel access error:', err);
-      cb({ error: 'Failed to update channel access' });
-    }
-  });
-
-  socket.on('reapply-role-access', (data, callback) => {
-    if (!data || typeof data !== 'object') return;
-    const cb = typeof callback === 'function' ? callback : () => {};
-    if (!socket.user.isAdmin && !userHasPermission(socket.user.id, 'manage_roles')) {
-      return cb({ error: 'Only admins can reapply access' });
-    }
-
-    const roleId = isInt(data.roleId) ? data.roleId : null;
-    if (!roleId) return cb({ error: 'Invalid role ID' });
-
-    const role = db.prepare('SELECT * FROM roles WHERE id = ?').get(roleId);
-    if (!role) return cb({ error: 'Role not found' });
-    if (!role.link_channel_access) return cb({ error: 'Channel access linking is not enabled for this role' });
-    if (!socket.user.isAdmin) {
-      const myLevel = getUserEffectiveLevel(socket.user.id);
-      if (role.level >= myLevel) return cb({ error: `You can only edit roles below your level (${myLevel})` });
-      if (roleTopHolderLevel(roleId) >= myLevel) return cb({ error: `Someone holds this role at or above your level (${myLevel})` });
-    }
-
-    const roleUsers = db.prepare('SELECT DISTINCT user_id FROM user_roles WHERE role_id = ?').all(roleId);
-    // Never into a DM, whatever an older version stored.
-    const grantChannels = db.prepare('SELECT rca.channel_id FROM role_channel_access rca JOIN channels c ON c.id = rca.channel_id WHERE rca.role_id = ? AND rca.grant_on_promote = 1 AND c.is_dm = 0').all(roleId);
-    const ins = db.prepare('INSERT OR IGNORE INTO channel_members (channel_id, user_id) VALUES (?, ?)');
-
-    const txn = db.transaction(() => {
-      roleUsers.forEach(u => {
-        grantChannels.forEach(c => ins.run(c.channel_id, u.user_id));
-      });
-    });
-    txn();
-
-    broadcastChannelLists();
-    cb({ success: true, affected: roleUsers.length });
-    _audit({ actor: socket.user, action: 'role_access_reapply',
-      target_type: 'role', target_id: roleId, target_name: role.name,
-      details: { members: roleUsers.length, channels: grantChannels.length } });
-  });
-
-  // ── Update own Groups ─────────────────────────────────────
-  socket.on('update-groups', (data, callback) => {
-    const cb = typeof callback === 'function' ? callback : () => {};
-    if (!data || typeof data !== 'object') return cb({ error: 'Invalid request' });
-    if (!Array.isArray(data.groupIds)) return cb({ error: 'Invalid group data' });
-    // A group can open channels and carry an upload limit. A guest sees only
-    // the channels the admin chose for guests, and a bot only what it was
-    // given, so neither picks groups for itself.
-    if (!maySelfAssign(socket.user)) return cb({ error: 'Groups are not available to this account' });
-
-    const groupIds = [...new Set(data.groupIds.map(id => isInt(id) ? id : null).filter(id => id !== null))];
-    try {
-      // Only level-0 roles may be self-selected.
-      const groups = groupIds.length
-        ? db.prepare(`
-            SELECT *
-            FROM roles
-            WHERE id IN (${groupIds.map(() => '?').join(',')})
-              AND level = 0
-          `).all(...groupIds)
-        : [];
-
-      // Reject any IDs that weren't valid level-0 groups.
-      if (groups.length !== groupIds.length) return cb({ error: 'Invalid group selection' });
-
-      const currentGroups = db.prepare(`
-        SELECT role_id
-        FROM user_roles
-        WHERE user_id = ?
-          AND channel_id IS NULL
-          AND role_id IN (
-            SELECT id FROM roles WHERE level = 0
-          )
-      `).all(socket.user.id);
-
-      const currentGroupIds = new Set(currentGroups.map(r => r.role_id));
-      const selectedGroupIds = new Set(groupIds);
-
-      const toAdd = groupIds.filter(id => !currentGroupIds.has(id));
-      const toRemove = [...currentGroupIds].filter(id => !selectedGroupIds.has(id));
-      const groupsNow = () => db.prepare(`
-        SELECT r.* FROM roles r JOIN user_roles ur ON ur.role_id = r.id
-        WHERE ur.user_id = ? AND ur.channel_id IS NULL AND r.level = 0
-        ORDER BY r.name COLLATE NOCASE
-      `).all(socket.user.id);
-      // Nothing changed, so nothing to refresh for anyone.
-      if (!toAdd.length && !toRemove.length) return cb({ success: true, groups: groupsNow() });
-
-      const txn = db.transaction(() => {
-        for (const roleId of toRemove) {
-          db.prepare(`
-            DELETE FROM user_roles
-            WHERE user_id = ?
-              AND role_id = ?
-              AND channel_id IS NULL
-          `).run(socket.user.id, roleId);
-          db.prepare('DELETE FROM user_role_perms WHERE user_id = ? AND role_id = ? AND channel_id IS NULL AND allowed = 1').run(socket.user.id, roleId);
-        }
-
-        for (const roleId of toAdd) {
-          db.prepare(`
-            INSERT INTO user_roles
-              (user_id, role_id, channel_id, granted_by, custom_level)
-            VALUES (?, ?, NULL, ?, NULL)
-          `).run(socket.user.id, roleId, socket.user.id);
-        }
-      });
-      txn();
-
-      // Apply linked channel access after the role changes have committed.
-      for (const roleId of toRemove) {
-        applyRoleChannelAccess(roleId, socket.user.id, 'revoke');
-      }
-      for (const roleId of toAdd) {
-        applyRoleChannelAccess(roleId, socket.user.id, 'grant');
-      }
-      refreshUserRoles(socket.user.id);
-
-      const updatedGroups = db.prepare(`
-        SELECT r.*
-        FROM roles r
-        JOIN user_roles ur ON ur.role_id = r.id
-        WHERE ur.user_id = ?
-          AND ur.channel_id IS NULL
-          AND r.level = 0
-        ORDER BY r.name COLLATE NOCASE
-      `).all(socket.user.id);
-
-      cb({
-        success: true,
-        groups: updatedGroups
-      });
-    } catch (err) {
-      console.error('Update groups error:', err);
-      cb({ error: 'Failed to update groups' });
-    }
-  });
 
   // ── Transfer admin ──────────────────────────────────────
   socket.on('transfer-admin', async (data, callback) => {

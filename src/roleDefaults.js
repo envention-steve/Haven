@@ -2,6 +2,11 @@
 
 // Stock roles for a new server (and Reset to Default).
 // Admin/host is users.is_admin, not a row in `roles`.
+//
+// The *Steps functions run on either database (db/transactionSteps.js); the
+// ones named without it answer in the same turn, on SQLite only.
+
+const { runSync } = require('./db/transactionSteps');
 
 const MEMBER_PERMS = [
   'edit_own_messages', 'delete_own_messages', 'send_self_destruct', 'upload_files',
@@ -29,45 +34,52 @@ const CHANNEL_MOD_PERMS = [
   'delete_own_messages', 'edit_own_messages', 'send_self_destruct',
 ];
 
-function seedDefaultRoles(db) {
-  const insertRole = db.prepare('INSERT INTO roles (name, level, scope, color) VALUES (?, ?, ?, ?)');
-  const insertPerm = db.prepare('INSERT INTO role_permissions (role_id, permission, allowed) VALUES (?, ?, 1)');
+const addRole = (db, name, level, scope, color) =>
+  db.prepare('INSERT INTO roles (name, level, scope, color) VALUES (?, ?, ?, ?) RETURNING id').get(name, level, scope, color);
 
-  const mod = insertRole.run('Mod', 50, 'server', '#3498db');
-  MOD_PERMS.forEach(p => insertPerm.run(mod.lastInsertRowid, p));
+function* addPermissions(db, roleId, perms) {
+  const insert = db.prepare('INSERT INTO role_permissions (role_id, permission, allowed) VALUES (?, ?, 1) ON CONFLICT DO NOTHING');
+  for (const p of perms) yield insert.run(roleId, p);
+}
+
+function* seedRolesSteps(db) {
+  const mod = yield addRole(db, 'Mod', 50, 'server', '#3498db');
+  yield* addPermissions(db, mod.id, MOD_PERMS);
 
   // Channel-scoped; the default channel creator role is the highest channel role.
-  const channelMod = insertRole.run('Channel Mod', 25, 'channel', '#2ecc71');
-  CHANNEL_MOD_PERMS.forEach(p => insertPerm.run(channelMod.lastInsertRowid, p));
+  const channelMod = yield addRole(db, 'Channel Mod', 25, 'channel', '#2ecc71');
+  yield* addPermissions(db, channelMod.id, CHANNEL_MOD_PERMS);
 
-  const member = insertRole.run('Member', 1, 'server', '#95a5a6');
-  db.prepare('UPDATE roles SET auto_assign = 1 WHERE id = ?').run(member.lastInsertRowid);
-  MEMBER_PERMS.forEach(p => insertPerm.run(member.lastInsertRowid, p));
+  const member = yield addRole(db, 'Member', 1, 'server', '#95a5a6');
+  yield db.prepare('UPDATE roles SET auto_assign = 1 WHERE id = ?').run(member.id);
+  yield* addPermissions(db, member.id, MEMBER_PERMS);
 
-  return { memberId: member.lastInsertRowid, modId: mod.lastInsertRowid, channelModId: channelMod.lastInsertRowid };
+  return { memberId: member.id, modId: mod.id, channelModId: channelMod.id };
 }
+const seedDefaultRoles = db => runSync(seedRolesSteps(db));
 
 // The Admin role (#5707): a real role at the top that whoever holds admin
 // wears, so they look the part. It adds no power (that comes from is_admin).
 // Its id is kept in server_settings so renaming it changes nothing, and an
 // admin who deletes it is never handed a new one.
-function getAdminRoleId(db) {
-  const row = db.prepare("SELECT value FROM server_settings WHERE key = 'admin_role_id'").get();
+function* adminRoleIdSteps(db) {
+  const row = yield db.prepare("SELECT value FROM server_settings WHERE key = 'admin_role_id'").get();
   const id = row ? parseInt(row.value, 10) : NaN;
   if (!Number.isInteger(id) || id <= 0) return null;
-  return db.prepare('SELECT id FROM roles WHERE id = ?').get(id) ? id : null;
+  return (yield db.prepare('SELECT id FROM roles WHERE id = ?').get(id)) ? id : null;
 }
+const getAdminRoleId = db => runSync(adminRoleIdSteps(db));
 
-function createAdminRole(db, { name = 'Admin', color = '#e74c3c', icon = null } = {}) {
+function* createAdminRoleSteps(db, { name = 'Admin', color = '#e74c3c', icon = null } = {}) {
   const { VALID_ROLE_PERMS, ADMIN_ONLY_PERMS } = require('./socketHandlers/helpers');
-  const id = db.prepare("INSERT INTO roles (name, level, scope, color, icon) VALUES (?, 99, 'server', ?, ?)")
-    .run(name, color, icon).lastInsertRowid;
-  const insertPerm = db.prepare('INSERT OR IGNORE INTO role_permissions (role_id, permission, allowed) VALUES (?, ?, 1)');
+  const { id } = yield addRole(db, name, 99, 'server', color);
+  if (icon) yield db.prepare('UPDATE roles SET icon = ? WHERE id = ?').run(icon, id);
   // Not the admin-only ones. The admin has those through is_admin, and on a
   // role they would pass to anyone, or any bot, the role was later given to.
-  VALID_ROLE_PERMS.filter(p => !ADMIN_ONLY_PERMS.includes(p)).forEach(p => insertPerm.run(id, p));
+  yield* addPermissions(db, id, VALID_ROLE_PERMS.filter(p => !ADMIN_ONLY_PERMS.includes(p)));
   return id;
 }
+const createAdminRole = (db, look) => runSync(createAdminRoleSteps(db, look));
 
 /**
  * One-time: Admin roles made before the rule above also hold the admin-only
@@ -88,13 +100,17 @@ function trimAdminRolePerms(db) {
 }
 
 /** Give the Admin role to someone who has just become admin. */
-function grantAdminRole(db, userId) {
-  const id = getAdminRoleId(db);
+function* grantAdminRoleSteps(db, userId) {
+  const id = yield* adminRoleIdSteps(db);
   if (!id || !userId) return;
-  const has = db.prepare('SELECT 1 FROM user_roles WHERE user_id = ? AND role_id = ? AND channel_id IS NULL').get(userId, id);
+  const has = yield db.prepare('SELECT 1 FROM user_roles WHERE user_id = ? AND role_id = ? AND channel_id IS NULL').get(userId, id);
   if (!has) {
-    db.prepare('INSERT INTO user_roles (user_id, role_id, channel_id, granted_by) VALUES (?, ?, NULL, ?)').run(userId, id, userId);
+    yield db.prepare('INSERT INTO user_roles (user_id, role_id, channel_id, granted_by) VALUES (?, ?, NULL, ?)').run(userId, id, userId);
   }
 }
+const grantAdminRole = (db, userId) => runSync(grantAdminRoleSteps(db, userId));
 
-module.exports = { MEMBER_PERMS, MOD_PERMS, CHANNEL_MOD_PERMS, seedDefaultRoles, getAdminRoleId, createAdminRole, grantAdminRole, trimAdminRolePerms };
+module.exports = {
+  MEMBER_PERMS, MOD_PERMS, CHANNEL_MOD_PERMS, seedDefaultRoles, seedRolesSteps, getAdminRoleId,
+  createAdminRole, createAdminRoleSteps, grantAdminRole, grantAdminRoleSteps, trimAdminRolePerms,
+};
