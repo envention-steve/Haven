@@ -40,6 +40,7 @@ const registerModCases = require('./modCases');
 const registerModerationReview = require('./moderationReview');
 const { timeoutNotices } = require('../staffTimeoutNotice');
 const createReadPositions = require('../db/readPositions');
+const registerCalendar = require('./calendar');
 const automod = require('../automod');
 const THEMES_DIR = path.join(__dirname, '..', '..', 'themes');
 
@@ -59,6 +60,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     io, db, logAudit, broadcastChannelLists, roomAudience, postingChecks: posting.postingChecks, roomChanges: new Map(),
   };
   const forumVotes = { io, db, broadcastChannelLists, voteChanges: new Map() };
+  const calendar = { io, db, logAudit, roomAudience, postingChecks: posting.postingChecks, calendarChanges: new Map() };
   const polls = { io, db, channelMembers, postingChecks: posting.postingChecks, pollChanges: new Map() };
   const profiles = {
     io, db, logAudit, postingChecks: posting.postingChecks, profileChanges: new Map(),
@@ -410,6 +412,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     registerForumTopics(socket, { io, db, logAudit, postingChecks: posting.postingChecks }, on);
     registerPolls(socket, polls, on);
     registerReadMarkers(socket, { io, db }, on);
+    registerCalendar(socket, calendar, on);
     registerBootstrapReads(socket, on);
     // Cosmetic presence pings do not write anything until their full feature
     // paths are migrated. They still go through session/rate checks.
