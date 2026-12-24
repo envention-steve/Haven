@@ -33,6 +33,8 @@ const { decoratePolls } = registerPolls;
 const { NEVER_SENT_SETTINGS, ADMIN_ONLY_SETTINGS } = require('./settingEffects');
 const { compatibleThemeFiles, validatedThemeDefault } = require('../themeMetadata');
 const writeAudit = require('../db/postgres/audit');
+const registerServerAccess = require('./serverAccess');
+const registerWebhooks = require('./webhooks');
 const { sweepExpiredChannels } = require('../db/channelDeletion');
 const { notifyExpiry } = require('./channelManagement');
 const registerChannelStructure = require('./channelStructure');
@@ -398,7 +400,9 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     registerRoleViews(socket, on, db, permissions);
     registerChannelSettings(socket, channelSettings, on);
     registerChannelFunctions(socket, channelSettings, on);
-    registerAdminLists(socket, { db, linkPolicy }, on);
+    const { sendInviteCodes } = registerAdminLists(socket, { db, linkPolicy }, on);
+    registerServerAccess(socket, { io, db, logAudit, generateChannelCode, sendInviteCodes }, on);
+    registerWebhooks(socket, { db, logAudit }, on);
     registerChannelStructure(socket, {
       io, db, broadcastChannelLists, generateChannelCode, roomAudience, forgetRoom,
       creationTopicRefusal: posting.creationTopicRefusal,

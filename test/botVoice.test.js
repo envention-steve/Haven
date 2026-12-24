@@ -21,6 +21,7 @@ const BOT_TOKEN = 'a'.repeat(64);
 
 function createDb() {
   const db = new Database(':memory:');
+  db.sql = require('../src/db/dialect').sqlite;
   db.exec(`
     CREATE TABLE users (id INTEGER PRIMARY KEY, is_admin INTEGER DEFAULT 0);
     CREATE TABLE channels (

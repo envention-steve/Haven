@@ -188,6 +188,19 @@ onBothServers('invite links', async (t, server) => {
     await db.prepare("DELETE FROM invite_codes WHERE code LIKE 'fill%'").run();
   });
 
+  await t.test('two people at once cannot take one code or pass the limit', async () => {
+    const [one, two] = await Promise.all([make(admin, { code: 'race' }), make(staff, { code: 'race' })]);
+    assert.deepEqual([one, two].map(got => got.toast?.message || got['error-msg']).sort(),
+      ['Invite link created: race', 'That code is already in use. Pick another.']);
+
+    const owned = () => db.prepare('SELECT COUNT(*) AS n FROM invite_codes WHERE created_by = ?').get(inviter.id);
+    for (let n = Number((await owned()).n); n < 24; n++) await db.prepare("INSERT INTO invite_codes (code, channels, created_by) VALUES (?, '[]', ?)").run(`fill${n}`, inviter.id);
+    const tab = await connect(inviter.token);
+    await Promise.all([guide, tab].map(client => make(client, { maxUses: 1 })));
+    assert.equal(Number((await owned()).n), 25);
+    await db.prepare("DELETE FROM invite_codes WHERE code LIKE 'fill%'").run();
+  });
+
   await t.test('changing and deleting one, and what sign-up makes of it', async () => {
     const { id } = await link('party');
     await set('registration_token_enabled', 'true');
@@ -275,6 +288,7 @@ onBothServers('webhooks', async (t, server) => {
     assert.deepEqual(await ask(other, 'delete-webhook', { id }), only('delete it'));
     assert.deepEqual(await ask(other, 'toggle-webhook', { id }), only('turn it on or off'));
     assert.deepEqual(await ask(other, 'update-webhook', { id, name: 'Mine', callback_url: 'https://evil.example' }), only('change it'));
+    assert.deepEqual(await ask(other, 'update-webhook', { id, can_use_voice: 1 }), { 'error-msg': "Only admins can change a bot's voice permission" });
     assert.deepEqual(await hook(id), before);
 
     // A bot in a channel you do not reach is not there for you, even your own.
