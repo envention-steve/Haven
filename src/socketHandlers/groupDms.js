@@ -4,7 +4,7 @@ const group = require('../db/groupDms');
 const { join } = require('../db/directMessages');
 const { transactionSteps } = require('../db/transactionSteps');
 const { isInt, NEW_DMS_PER_HOUR } = require('./helpers');
-const { clearChannelRuntimeState } = require('../channelRotation');
+const { forgetRoom } = require('./channelManagement');
 const { CONVERSATION_REFUSAL } = require('../protectedMessages');
 const { purgeDm, releaseDmUploads, deleteDm } = require('./dmPurge');
 const createPostingWait = require('./postingWait');
@@ -14,6 +14,8 @@ function registerGroupDms(socket, on, ctx) {
   const { io, db, state } = ctx;
   const pg = db.kind === 'postgres';
   const sqliteWait = !pg && createPostingWait(socket, ctx);
+  // The PostgreSQL preview hands over the live side of its rooms (liveAccess,
+  // forgetRoom) with the state.
   if (!state.groupInviteLog) state.groupInviteLog = new Map();
 
   // The returned function delivers events after commit. SQLite runs the whole
@@ -208,7 +210,7 @@ function registerGroupDms(socket, on, ctx) {
     return async () => {
       const sockets = socketsOf([userId]);
       if (removedBy) for (const s of sockets) s.emit('kicked', { channelCode: ch.code, group: true, reason: '' });
-      ctx.liveAccess?.dropFromVoice(userId, [ch.code], 'You are no longer in this group');
+      (ctx.liveAccess || state.liveAccess)?.dropFromVoice(userId, [ch.code], 'You are no longer in this group');
       for (const s of sockets) {
         s.leave('channel:' + ch.code);
         s.emit('channel-deleted', { code: ch.code });
@@ -219,7 +221,7 @@ function registerGroupDms(socket, on, ctx) {
         emitNotice(notice);
       } else if (deleted) {
         await releaseDmUploads(db, deleted);
-        clearChannelRuntimeState(state, ch.code);
+        forgetRoom(ctx, ch.code);
       } else {
         console.log(`[protected] Kept group DM "${ch.code}" after its last member left: it holds protected messages`);
       }
@@ -255,7 +257,7 @@ function registerGroupDms(socket, on, ctx) {
     if (!deleted) return error(CONVERSATION_REFUSAL);
     return async () => {
       await releaseDmUploads(db, deleted);
-      clearChannelRuntimeState(state, ch.code);
+      forgetRoom(ctx, ch.code);
       for (const s of socketsOf(told)) {
         s.emit('group-dm-deleted', { code: ch.code });
         s.leave('channel:' + ch.code);

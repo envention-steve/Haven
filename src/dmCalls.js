@@ -1,9 +1,14 @@
 'use strict';
+const { runSync, runAsync } = require('./db/transactionSteps');
 const RING_MS = 45000;
 const RING_COOLDOWN_MS = 30000;
 const RING_WINDOW_MS = 300000;
 const RING_WINDOW_MAX = 6;
-module.exports = function createDmCalls({ io, db, voiceUsers, sendPushNotifications }) {
+// tellRoom sends to everyone in the conversation. PostgreSQL brings its own,
+// which looks up who that is.
+module.exports = function createDmCalls({ io, db, voiceUsers, sendPushNotifications,
+  tellRoom = (code, event, data) => io.to(`channel:${code}`).emit(event, data) }) {
+  const pg = db.kind === 'postgres';
   const calls = new Map();
   const ringLog = new Map();
   const mayRing = (userId, code, now) => {
@@ -31,13 +36,16 @@ module.exports = function createDmCalls({ io, db, voiceUsers, sendPushNotificati
   }
   function postMissed(code, call) {
     const content = `Missed call from ${call.callerName}`;
+    const failed = (err) => console.warn('[calls] Could not record a missed call:', err.message);
+    const tell = (row) => tellRoom(code, 'new-message', {
+      channelCode: code,
+      message: { id: Number(row.id), user_id: call.callerId, username: call.callerName, content, type: 'missed_call', system: true, silent: true, created_at: new Date().toISOString(), reply_to: null, replyContext: null, reactions: [], edited_at: null },
+    });
     try {
-      const info = db.prepare("INSERT INTO messages (channel_id, user_id, content, type) VALUES (?, ?, ?, 'missed_call')").run(call.channelId, call.callerId, content);
-      io.to(`channel:${code}`).emit('new-message', {
-        channelCode: code,
-        message: { id: Number(info.lastInsertRowid), user_id: call.callerId, username: call.callerName, content, type: 'missed_call', system: true, silent: true, created_at: new Date().toISOString(), reply_to: null, replyContext: null, reactions: [], edited_at: null },
-      });
-    } catch (err) { console.warn('[calls] Could not record a missed call:', err.message); }
+      const saved = db.prepare("INSERT INTO messages (channel_id, user_id, content, type) VALUES (?, ?, ?, 'missed_call') RETURNING id").get(call.channelId, call.callerId, content);
+      if (pg) saved.then(tell).catch(failed);
+      else tell(saved);
+    } catch (err) { failed(err); }
   }
   function ringTimeout(code) {
     const call = calls.get(code);
@@ -47,13 +55,14 @@ module.exports = function createDmCalls({ io, db, voiceUsers, sendPushNotificati
     call.ringing.clear();
     tellCallerIfAlone(code, call, 'timeout');
   }
-  function joined(code, user) {
+  // `known` is the channel with its members, where the caller has read them.
+  function joined(code, user, known) {
     if (calls.has(code)) return sync(code);
-    const ch = channelOf(code);
+    const ch = known || channelOf(code);
     if (!ch || !ch.is_dm) return;
     const room = inRoom(code);
     if (room.size !== 1 || !room.has(user.id)) return;
-    const members = membersOf(ch.id);
+    const members = known ? known.members : membersOf(ch.id);
     if (!members.includes(user.id)) return;
     const now = Date.now();
     const call = {
@@ -67,16 +76,17 @@ module.exports = function createDmCalls({ io, db, voiceUsers, sendPushNotificati
     call.timer = setTimeout(() => ringTimeout(code), RING_MS);
     try { sendPushNotifications?.(ch.id, code, call.isGroup ? ch.name : call.callerName, user.id, call.callerName, 'Incoming call'); } catch { /* push logs its own failures; it must never stop the in-app ring */ }
   }
-  function sync(code) {
+  // `gone`: the conversation itself was deleted, with any missed call in it.
+  function sync(code, gone = false) {
     const call = calls.get(code);
     if (!call) return;
     const room = inRoom(code);
     if (room.size === 0) {
       clearTimeout(call.timer);
-      if (call.ringing.size && !call.answered) postMissed(code, call);
+      if (call.ringing.size && !call.answered && !gone) postMissed(code, call);
       for (const userId of call.ringing) emitToUser(userId, 'dm-call-ring-stop', { code, reason: 'ended', callerName: call.callerName });
       calls.delete(code);
-      io.to(`channel:${code}`).emit('dm-call-ended', { code });
+      if (!gone) tellRoom(code, 'dm-call-ended', { code });
       return;
     }
     for (const userId of [...call.ringing]) {
@@ -99,12 +109,21 @@ module.exports = function createDmCalls({ io, db, voiceUsers, sendPushNotificati
   function snapshotFor(socket) {
     const userId = socket.user?.id;
     if (!userId) return;
-    const list = [];
-    for (const [code, call] of calls) {
-      if (!membersOf(call.channelId).includes(userId)) continue;
-      list.push({ ...describe(code, call), ringing: call.ringing.has(userId) });
+    function* theirs() {
+      const mine = new Set();
+      for (const { channelId } of [...calls.values()]) {
+        if (yield db.prepare('SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?').get(channelId, userId)) mine.add(channelId);
+      }
+      // As the calls are now: one can have ended while PostgreSQL answered.
+      const list = [...calls].filter(([, call]) => mine.has(call.channelId))
+        .map(([code, call]) => ({ ...describe(code, call), ringing: call.ringing.has(userId) }));
+      socket.emit('dm-call-state', { calls: list });
     }
-    socket.emit('dm-call-state', { calls: list });
+    return pg ? runAsync(theirs()) : runSync(theirs());
   }
-  return { joined, sync, decline, snapshotFor };
+  function close() {
+    for (const call of calls.values()) clearTimeout(call.timer);
+    calls.clear();
+  }
+  return { joined, sync, decline, snapshotFor, close };
 };

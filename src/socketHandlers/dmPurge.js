@@ -3,7 +3,7 @@
 const storage = require('../storage');
 const { releasableUploads } = require('./helpers');
 const group = require('../db/groupDms');
-const { clearChannelRuntimeState } = require('../channelRotation');
+const { forgetRoom } = require('./channelManagement');
 const { protectedCount, countKept, CONVERSATION_REFUSAL } = require('../protectedMessages');
 
 const UPLOAD_PATH_RE = /\/uploads\/((?!(?:bot-audio|deleted-attachments|stickers)\/)(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_.-]+)/g;
@@ -94,7 +94,7 @@ function* deleteDm(tx, socket, ctx, data, callback, leave, deleteForEveryone) {
     if (outsiders && ctx.logAudit) await ctx.logAudit({ actor: socket.user, action: 'dm_delete',
       target_type: 'channel', target_id: ch.id, target_name: outsiders.join(', ') });
     ctx.io.to('channel:' + code).to('voice:' + code).emit('channel-deleted', { code });
-    clearChannelRuntimeState(ctx.state, code);
+    forgetRoom(ctx, code);
     if (done) done({ success: true });
   };
 }

@@ -56,6 +56,8 @@ const { ipBanRefusal } = require('../ipBanGuard');
 
 const { createActivity } = require('../activity');
 const createDmCalls = require('../dmCalls');
+const { afkRules, leaveIdleVoice } = require('../voiceAfk');
+const { runSync } = require('../db/transactionSteps');
 const ferry = require('../ferry');
 const ferryReactions = require('../ferryReactions');
 
@@ -1866,42 +1868,7 @@ function setupSocketHandlers(io, db, opts = {}) {
   // AFK voice auto-move (every 30s)
   setInterval(() => {
     try {
-      const afkChannels = db.prepare(
-        "SELECT code, afk_sub_code, afk_timeout_minutes FROM channels WHERE afk_sub_code IS NOT NULL AND afk_sub_code != '' AND afk_timeout_minutes > 0"
-      ).all();
-      if (!afkChannels.length) return;
-
-      const afkMap = new Map();
-      for (const ch of afkChannels) {
-        afkMap.set(ch.code, { afkSubCode: ch.afk_sub_code, timeout: ch.afk_timeout_minutes });
-        const subs = db.prepare("SELECT code FROM channels WHERE parent_channel_id = (SELECT id FROM channels WHERE code = ?)").all(ch.code);
-        for (const sub of subs) {
-          if (sub.code !== ch.afk_sub_code) {
-            afkMap.set(sub.code, { afkSubCode: ch.afk_sub_code, timeout: ch.afk_timeout_minutes });
-          }
-        }
-      }
-
-      for (const [code, room] of voiceUsers) {
-        const afkConfig = afkMap.get(code);
-        if (!afkConfig) continue;
-        const cutoff = Date.now() - (afkConfig.timeout * 60 * 1000);
-        for (const [userId, user] of room) {
-          const lastActive = voiceLastActivity.get(userId);
-          if (lastActive && lastActive < cutoff) {
-            const userSocket = io.sockets.sockets.get(user.socketId);
-            if (!userSocket) continue;
-            if (afkConfig.afkSubCode === '__leave__') {
-              // Disconnect rather than move (#5801).
-              userSocket.emit('voice-afk-leave', { channelCode: code, minutes: afkConfig.timeout });
-            } else {
-              userSocket.emit('voice-afk-move', { channelCode: afkConfig.afkSubCode });
-            }
-            handleVoiceLeave(userSocket, code);
-            voiceLastActivity.set(userId, Date.now());
-          }
-        }
-      }
+      leaveIdleVoice({ io, state, handleVoiceLeave }, runSync(afkRules(db)));
     } catch (err) {
       // An uncaught throw here would crash the server; the next tick retries.
       throttledWarn('AFK voice sweep failed', err);

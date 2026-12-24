@@ -5,6 +5,8 @@
 const path = require('path');
 const { verifyTokenAsync, generateTokenAsync, generateChannelCode } = require('../auth');
 const createPermissions = require('./asyncPermissions');
+const registerVoice = require('./voice');
+const createPostgresVoice = require('./postgresVoice');
 const createChannelLists = require('./channelList');
 const { parseBorderTransform, profileLinksFromRow, toReplyContext } = require('./helpers');
 const { REPLY_CONTEXT_SELECT } = require('../db/messagePosting');
@@ -41,6 +43,7 @@ const registerModerationReview = require('./moderationReview');
 const { timeoutNotices } = require('../staffTimeoutNotice');
 const createReadPositions = require('../db/readPositions');
 const automod = require('../automod');
+const CALL_SETUP = new Set(['voice-offer', 'voice-answer', 'voice-ice-candidate']);
 const THEMES_DIR = path.join(__dirname, '..', '..', 'themes');
 
 function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
@@ -69,7 +72,8 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
   const listRequests = new WeakMap();
   let listBroadcastRunning = false;
   let listBroadcastAgain = false;
-  const groupState = { groupInviteLog: new Map() };
+  const voice = createPostgresVoice(io, db, { permissions, presence, roomAudience, logAudit });
+  const groupState = { groupInviteLog: new Map(), liveAccess: voice.liveAccess, forgetRoom };
   const viewers = new Map();
   // Snapshot recipients while the room and its grants still exist. A stale
   // Socket.IO subscription alone does not grant access to forum or timer events.
@@ -102,6 +106,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
   }
 
   async function announceRename(socket, names) {
+    voice.renamed(socket);
     const channelCode = socket.currentChannel;
     if (!channelCode) return;
     try {
@@ -121,6 +126,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
   }
 
   function forgetRoom(code) {
+    voice.endCall(code);
     for (const [id, viewed] of viewers) {
       if (viewed !== code) continue;
       const socket = io.sockets.sockets.get(id);
@@ -246,10 +252,15 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
         queue = queue.then(async () => {
           const now = Date.now();
           const history = (floods.get(socket.user.id) || []).filter(at => now - at < 10000);
-          if (history.length >= 400) throw new Error('Too many requests');
-          history.push(now); floods.set(socket.user.id, history);
+          // Joining a big call is a burst of signals, each to one person in it.
+          if (!CALL_SETUP.has(event)) {
+            if (history.length >= 400) throw new Error('Too many requests');
+            history.push(now);
+          }
+          floods.set(socket.user.id, history);
           const account = await currentAccount(socket);
           if (!account) {
+            voice.leaveAll(socket);
             socket.emit('session-invalidated');
             socket.disconnect(true);
             return;
@@ -273,6 +284,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     on('get-channels', async () => {
       listSubscribers.add(socket);
       await sendChannelList(socket, socket.user.isAdmin);
+      await voice.dmCalls.snapshotFor(socket);
     });
     on('get-server-settings', async () => {
       const saved = await settings();
@@ -290,10 +302,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
       visible.gif_search_available = 'false'; // external integrations are outside this preview
       socket.emit('server-settings', visible, {});
     });
-    on('get-voice-counts', async () => {
-      const channels = await db.prepare('SELECT c.id, c.code, c.role_gate FROM channels c JOIN channel_members cm ON cm.channel_id = c.id WHERE cm.user_id = ?').all(socket.user.id);
-      for (const ch of channels) if (socket.user.isAdmin || await permissions.roleGateAllows(socket.user.id, ch)) socket.emit('voice-count-update', { code: ch.code, count: 0, users: [] });
-    });
+    on('get-voice-counts', () => voice.sendCounts(socket));
     on('enter-channel', async data => {
       const ch = await accessible(socket, data?.code);
       if (ch.is_group) throw new Error('This channel type is not available on this server yet');
@@ -342,10 +351,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
         id !== socket.id && allowed.has(io.sockets.sockets.get(id)?.user?.id));
       if (ids.length) io.to(ids).emit('user-typing', { channelCode: code, userId: socket.user.id, username: socket.user.displayName });
     });
-    on('request-voice-users', async data => {
-      const ch = await accessible(socket, data?.code);
-      socket.emit('voice-users', { channelCode: ch.code, users: [] });
-    });
+    on('request-voice-users', async data => voice.sendRoster(socket, await accessible(socket, data?.code)));
     on('get-messages', async data => {
       const ch = await accessible(socket, data?.code);
       if (ch.is_group) throw new Error('This channel type is not available on this server yet');
@@ -379,6 +385,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
         m.thread = threadMap.get(m.id) || null;
         m.reactions = await listReactions(db, m.id);
         m.pinned = !!await db.prepare('SELECT 1 FROM pinned_messages WHERE message_id = ?').get(m.id);
+        if (m.type === 'missed_call') m.system = true;
         m.borderTransform = parseBorderTransform(m.border_transform);
         delete m.border_transform;
         m.animateProfile = m.animate_profile || 'trigger';
@@ -395,6 +402,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     registerProfiles(socket, profiles, on);
     registerPreferences(socket, { db }, on);
     registerEncryptionKeys(socket, { io, db }, on);
+    registerVoice(socket, voice.ctx, on);
     registerRoleViews(socket, on, db, permissions);
     registerChannelSettings(socket, channelSettings, on);
     registerChannelFunctions(socket, channelSettings, on);
@@ -416,6 +424,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     for (const event of ['visibility-change','get-my-badges','get-user-badges','get-game-activity','user-active']) on(event, async () => {});
     socket.on('disconnect', () => {
       listSubscribers.delete(socket);
+      voice.disconnected(socket);
       const code = viewers.get(socket.id);
       viewers.delete(socket.id);
       presence.refreshUser(socket.user.id, code).catch(err => console.warn('[postgres-preview] presence cleanup failed:', err.code || err.message));
@@ -442,6 +451,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     logAudit, broadcastChannelLists,
     close: async () => {
       clearInterval(expiryTimer);
+      voice.close();
       await activeSweep;
       viewers.clear(); floods.clear(); listSubscribers.clear(); posting.close();
     },

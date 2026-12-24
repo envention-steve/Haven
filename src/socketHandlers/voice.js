@@ -1,9 +1,14 @@
 'use strict';
 
+const createPermissions = require('./asyncPermissions');
+const { runSync } = require('../db/transactionSteps');
 const { isString, isInt } = require('./helpers');
 
-module.exports = function register(socket, ctx) {
-  const { io, db, state, userHasPermission, getUserEffectiveLevel, getUserHighestRole,
+// Who is in a call lives in memory on both backends. The database only says
+// who may join or remove someone: SQLite answers in the same turn, PostgreSQL
+// through ctx.checked, which postgresVoice.js explains.
+module.exports = function register(socket, ctx, on = socket.on.bind(socket)) {
+  const { io, db, state, userHasPermission, getUserHighestRole,
           broadcastVoiceUsers, voiceCodesVisibleTo, emitOnlineUsers, handleVoiceLeave, touchVoiceActivity,
           pruneStaleVoiceUsers, mentionableMembersFor,
           getActiveMusicSyncState, getMusicQueuePayload, botAudioManager } = ctx;
@@ -11,6 +16,11 @@ module.exports = function register(socket, ctx) {
           activeScreenSharers, activeScreenSessions, activeWebcamUsers,
           streamViewers, pendingTempDelete,
           pendingVoiceLeave } = state;
+  const pg = db.kind === 'postgres';
+  // Screens, cameras, streams, music and bots are not on the PostgreSQL
+  // preview yet, which answers their events itself. It has its own voice
+  // counts and member lists.
+  const onSqlite = pg ? () => {} : on;
   const activeWebcamStreamIds = state.activeWebcamStreamIds || (state.activeWebcamStreamIds = new Map());
 
   // Direct (peer to peer) or through the voice relay. Settled by whoever
@@ -79,6 +89,7 @@ module.exports = function register(socket, ctx) {
   });
 
   function sendCurrentBotAudio(code) {
+    if (pg) return;
     const current = botAudioManager?.getCurrent(code);
     if (current) socket.emit('bot-audio-play', current);
     else socket.emit('bot-audio-stop', { channelCode: code, reason: 'sync' });
@@ -95,6 +106,7 @@ module.exports = function register(socket, ctx) {
 
   // ── Local helper: broadcast stream/viewer info ──────────
   function broadcastStreamInfo(code) {
+    if (pg) return;
     const voiceRoom = voiceUsers.get(code);
     if (!voiceRoom) return;
     const sharers = activeScreenSharers.get(code);
@@ -122,11 +134,46 @@ module.exports = function register(socket, ctx) {
 
   // ── Voice join ──────────────────────────────────────────
   // (#5687) On unless an admin switched it off under Guest Access.
-  function guestsMayUseVoice() {
+  function* guestsMayUseVoice(tx) {
     try {
-      const row = db.prepare("SELECT value FROM server_settings WHERE key = 'guests_allow_voice'").get();
+      const row = yield tx.prepare("SELECT value FROM server_settings WHERE key = 'guests_allow_voice'").get();
       return !(row && row.value === 'false');
-    } catch { return true; }
+    } catch (err) {
+      if (pg) throw err;
+      return true;
+    }
+  }
+
+  const VOICE_CHANNEL = `SELECT id, name, is_dm, role_gate, voice_enabled, voice_user_limit, voice_bitrate
+    FROM channels WHERE code = ?`;
+
+  function* isMember(tx, channelId) {
+    return !!(yield tx.prepare('SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?').get(channelId, socket.user.id));
+  }
+
+  // A role gate on the channel covers its voice room too (#5597).
+  function* gateRefusal(tx, channel) {
+    if (socket.user.isAdmin || !(pg || ctx.roleGateAllows)) return null;
+    const allowed = pg ? yield createPermissions(tx).roleGateAllows(socket.user.id, channel) : ctx.roleGateAllows(socket.user.id, channel);
+    return allowed ? null : 'This channel needs a role you do not hold';
+  }
+
+  // Guests skip the role permission, since they hold no roles. An admin can
+  // keep them to text with one switch instead (#5687).
+  function* talkRefusal(tx, channel) {
+    if (socket.user.isGuest) return (yield* guestsMayUseVoice(tx)) ? null : 'Guests cannot join voice on this server';
+    const may = pg ? createPermissions(tx).userHasPermission : userHasPermission;
+    if (!socket.user.isAdmin && !(yield may(socket.user.id, 'use_voice', channel.id))) return 'You don\'t have permission to use voice chat';
+    return null;
+  }
+
+  // Asked in the turn that puts the person in the call, so two people cannot
+  // both take the last place.
+  function fullRefusal(code, channel, countSelf) {
+    const room = voiceUsers.get(code);
+    const size = room ? room.size : 0;
+    if (!(channel.voice_user_limit > 0) || size < channel.voice_user_limit || (!countSelf && room.has(socket.user.id))) return null;
+    return `Voice is full (${size}/${channel.voice_user_limit})`;
   }
 
   // Rejoining after a reconnect and the server's own heal put someone back in
@@ -134,65 +181,116 @@ module.exports = function register(socket, ctx) {
   // checks it makes. They used to check only membership, so someone refused
   // voice (no use_voice, missing the channel's required roles, a guest on a
   // text-only server) could get in that way, and past a full room.
-  function voiceEntryRefusal(code, channelId) {
-    if (!socket.user.isAdmin && ctx.roleGateAllows && !ctx.roleGateAllows(socket.user.id, db.prepare('SELECT id, role_gate FROM channels WHERE id = ?').get(channelId))) {
-      return 'This channel needs a role you do not hold';
-    }
-    if (!socket.user.isAdmin && !socket.user.isGuest && !userHasPermission(socket.user.id, 'use_voice', channelId)) {
-      return 'You don\'t have permission to use voice chat';
-    }
-    if (socket.user.isGuest && !guestsMayUseVoice()) return 'Guests cannot join voice on this server';
-    const lim = db.prepare('SELECT voice_user_limit FROM channels WHERE id = ?').get(channelId);
-    const room = voiceUsers.get(code);
-    if (lim && lim.voice_user_limit > 0 && !(room && room.has(socket.user.id)) && (room ? room.size : 0) >= lim.voice_user_limit) {
-      return `Voice is full (${room.size}/${lim.voice_user_limit})`;
-    }
-    return null;
+  function* reentryRefusal(tx, channel) {
+    return (yield* gateRefusal(tx, channel)) || (yield* talkRefusal(tx, channel));
   }
 
-  socket.on('dm-call-decline', (data) => {
+  // Read what a change to a call depends on, then make it in one turn.
+  function checked(read, change) {
+    return pg ? ctx.checked(socket, read, change) : change(runSync(read(db)));
+  }
+
+  // Everyone a call in a DM can ring, read together with the checks.
+  function* withRinging(tx, channel) {
+    if (!pg || !channel.is_dm) return channel;
+    const rows = yield tx.prepare('SELECT user_id FROM channel_members WHERE channel_id = ?').all(channel.id);
+    return { ...channel, members: rows.map(r => r.user_id) };
+  }
+
+  // What is already playing or shown in a call, for someone who comes in.
+  function sendLiveMedia(code) {
+    if (pg) return;
+    // Send active music state to late joiner
+    const music = activeMusic.get(code);
+    if (music) {
+      socket.emit('music-shared', {
+        userId: music.userId,
+        username: music.username,
+        url: music.url,
+        title: music.title,
+        trackId: music.id,
+        channelCode: code,
+        resolvedFrom: music.resolvedFrom,
+        syncState: getActiveMusicSyncState(music)
+      });
+    }
+    socket.emit('music-queue-update', getMusicQueuePayload(code));
+    sendCurrentBotAudio(code);
+
+    // Send active screen share info: tell screen sharers to renegotiate
+    const sharers = activeScreenSharers.get(code);
+    emitActiveScreenSnapshot(code);
+    if (sharers && sharers.size > 0) {
+      setTimeout(() => {
+        for (const sharerId of sharers) {
+          const sharerInfo = voiceUsers.get(code)?.get(sharerId);
+          if (sharerInfo) {
+            io.to(sharerInfo.socketId).emit('renegotiate-screen', {
+              targetUserId: socket.user.id,
+              channelCode: code
+            });
+          }
+        }
+      }, 2000);
+    }
+
+    // Send active webcam info: tell webcam users to renegotiate
+    const camUsers = activeWebcamUsers.get(code);
+    if (camUsers && camUsers.size > 0) {
+      socket.emit('active-webcam-users', {
+        channelCode: code,
+        users: Array.from(camUsers).map(uid => {
+          const u = voiceUsers.get(code)?.get(uid);
+          return u ? { id: uid, username: u.username, streamId: activeWebcamStreamIds.get(code)?.get(uid) || null } : null;
+        }).filter(Boolean)
+      });
+      setTimeout(() => {
+        for (const camUserId of camUsers) {
+          const camUserInfo = voiceUsers.get(code)?.get(camUserId);
+          if (camUserInfo) {
+            io.to(camUserInfo.socketId).emit('renegotiate-webcam', {
+              targetUserId: socket.user.id,
+              channelCode: code
+            });
+          }
+        }
+      }, 2500);
+    }
+  }
+
+  on('dm-call-decline', (data) => {
     const code = typeof data?.code === 'string' ? data.code.trim() : '';
     if (!/^[a-f0-9]{8}$/i.test(code)) return;
     ctx.dmCalls?.decline(code, socket.user);
   });
-  socket.on('voice-join', (data) => {
+  on('voice-join', (data) => {
     if (!data || typeof data !== 'object') return;
     socket.relayCapable = data.relay === 1;
     const code = typeof data.code === 'string' ? data.code.trim() : '';
     if (!code || !/^[a-f0-9]{8}$/i.test(code)) return;
 
-    const vch = db.prepare('SELECT id FROM channels WHERE code = ?').get(code);
-    if (!vch) return;
-    const vMember = db.prepare(
-      'SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?'
-    ).get(vch.id, socket.user.id);
-    if (!vMember) return socket.emit('error-msg', 'Not a member of this channel');
-    // A role gate on the channel covers its voice room too (#5597).
-    if (!socket.user.isAdmin && ctx.roleGateAllows && !ctx.roleGateAllows(socket.user.id, db.prepare('SELECT id, role_gate FROM channels WHERE id = ?').get(vch.id))) {
-      return socket.emit('error-msg', 'This channel needs a role you do not hold');
-    }
-
-    const vchSettings = db.prepare('SELECT voice_enabled, voice_user_limit, voice_bitrate FROM channels WHERE code = ?').get(code);
-    if (vchSettings && vchSettings.voice_enabled === 0) {
-      socket.emit('error-msg', 'Voice is disabled in this channel');
-      socket.emit('voice-channel-gone', { code });
-      return;
-    }
-    if (!socket.user.isAdmin && !socket.user.isGuest && !userHasPermission(socket.user.id, 'use_voice', vch.id)) {
-      return socket.emit('error-msg', 'You don\'t have permission to use voice chat');
-    }
-    // Guests skip the role permission above, since they hold no roles. An
-    // admin can keep them to text with one switch instead (#5687).
-    if (socket.user.isGuest && !guestsMayUseVoice()) {
-      return socket.emit('error-msg', 'Guests cannot join voice on this server');
-    }
-    if (vchSettings && vchSettings.voice_user_limit > 0) {
-      const currentCount = voiceUsers.has(code) ? voiceUsers.get(code).size : 0;
-      if (currentCount >= vchSettings.voice_user_limit) {
-        return socket.emit('error-msg', `Voice is full (${currentCount}/${vchSettings.voice_user_limit})`);
+    return checked(function* (tx) {
+      const channel = yield tx.prepare(VOICE_CHANNEL).get(code);
+      if (!channel) return null;
+      if (!(yield* isMember(tx, channel.id))) return { refusal: 'Not a member of this channel' };
+      const gated = yield* gateRefusal(tx, channel);
+      if (gated) return { refusal: gated };
+      if (channel.voice_enabled === 0) return { refusal: 'Voice is disabled in this channel', gone: true };
+      const refusal = yield* talkRefusal(tx, channel);
+      return refusal ? { refusal } : { channel: yield* withRinging(tx, channel) };
+    }, found => {
+      if (!found) return;
+      const refusal = found.refusal || fullRefusal(code, found.channel, true);
+      if (refusal) {
+        socket.emit('error-msg', refusal);
+        if (found.gone) socket.emit('voice-channel-gone', { code });
+        return;
       }
-    }
+      joinCall(code, found.channel);
+    });
+  });
 
+  function joinCall(code, channel) {
     // Leave any previous voice room first
     for (const [prevCode, room] of voiceUsers) {
       if (room.has(socket.user.id) && prevCode !== code) {
@@ -288,7 +386,7 @@ module.exports = function register(socket, ctx) {
     socket.emit('voice-existing-users', {
       channelCode: code,
       users: existingUsers.map(serializeVoicePeer),
-      voiceBitrate: vchSettings ? (vchSettings.voice_bitrate || 0) : 0,
+      voiceBitrate: channel.voice_bitrate || 0,
       transport: callKind(code, existingUsers.some(u => !u.isBot)),
     });
 
@@ -300,66 +398,11 @@ module.exports = function register(socket, ctx) {
     });
 
     broadcastVoiceUsers(code);
-    ctx.dmCalls?.joined(code, socket.user);
+    ctx.dmCalls?.joined(code, socket.user, pg ? channel : undefined);
     broadcastStreamInfo(code);
 
-    // Send active music state to late joiner
-    const music = activeMusic.get(code);
-    if (music) {
-      socket.emit('music-shared', {
-        userId: music.userId,
-        username: music.username,
-        url: music.url,
-        title: music.title,
-        trackId: music.id,
-        channelCode: code,
-        resolvedFrom: music.resolvedFrom,
-        syncState: getActiveMusicSyncState(music)
-      });
-    }
-    socket.emit('music-queue-update', getMusicQueuePayload(code));
-    sendCurrentBotAudio(code);
-
-    // Send active screen share info: tell screen sharers to renegotiate
-    const sharers = activeScreenSharers.get(code);
-    emitActiveScreenSnapshot(code);
-    if (sharers && sharers.size > 0) {
-      setTimeout(() => {
-        for (const sharerId of sharers) {
-          const sharerInfo = voiceUsers.get(code)?.get(sharerId);
-          if (sharerInfo) {
-            io.to(sharerInfo.socketId).emit('renegotiate-screen', {
-              targetUserId: socket.user.id,
-              channelCode: code
-            });
-          }
-        }
-      }, 2000);
-    }
-
-    // Send active webcam info: tell webcam users to renegotiate
-    const camUsers = activeWebcamUsers.get(code);
-    if (camUsers && camUsers.size > 0) {
-      socket.emit('active-webcam-users', {
-        channelCode: code,
-        users: Array.from(camUsers).map(uid => {
-          const u = voiceUsers.get(code)?.get(uid);
-          return u ? { id: uid, username: u.username, streamId: activeWebcamStreamIds.get(code)?.get(uid) || null } : null;
-        }).filter(Boolean)
-      });
-      setTimeout(() => {
-        for (const camUserId of camUsers) {
-          const camUserInfo = voiceUsers.get(code)?.get(camUserId);
-          if (camUserInfo) {
-            io.to(camUserInfo.socketId).emit('renegotiate-webcam', {
-              targetUserId: socket.user.id,
-              channelCode: code
-            });
-          }
-        }
-      }, 2500);
-    }
-  });
+    sendLiveMedia(code);
+  }
 
   // ── WebRTC signaling ────────────────────────────────────
   // Renegotiation offers include candidates already gathered by the live
@@ -377,7 +420,7 @@ module.exports = function register(socket, ctx) {
   const MAX_OFFER_ID_SIZE = 96;
   const MAX_ICE_SIZE = 2048;  // 2 KB, ICE candidates are small
 
-  socket.on('voice-offer', (data) => {
+  on('voice-offer', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8) || !isInt(data.targetUserId) || !data.offer) return;
     if (typeof data.offer !== 'object' || JSON.stringify(data.offer).length > MAX_SDP_SIZE) return;
@@ -394,7 +437,7 @@ module.exports = function register(socket, ctx) {
     }
   });
 
-  socket.on('voice-answer', (data) => {
+  on('voice-answer', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8) || !isInt(data.targetUserId) || !data.answer) return;
     if (typeof data.answer !== 'object' || JSON.stringify(data.answer).length > MAX_SDP_SIZE) return;
@@ -411,7 +454,7 @@ module.exports = function register(socket, ctx) {
     }
   });
 
-  socket.on('voice-ice-candidate', (data) => {
+  on('voice-ice-candidate', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8) || !isInt(data.targetUserId)) return;
     if (data.candidate && (typeof data.candidate !== 'object' || JSON.stringify(data.candidate).length > MAX_ICE_SIZE)) return;
@@ -426,7 +469,7 @@ module.exports = function register(socket, ctx) {
     }
   });
 
-  socket.on('voice-link-state', (data) => {
+  on('voice-link-state', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8) || !isInt(data.targetUserId) || typeof data.down !== 'boolean') return;
     if (!voiceUsers.get(data.code)?.has(socket.user.id)) return;
@@ -435,7 +478,7 @@ module.exports = function register(socket, ctx) {
   });
 
   // ── Voice leave ─────────────────────────────────────────
-  socket.on('voice-leave', (data, callback) => {
+  on('voice-leave', (data, callback) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8)) return;
     handleVoiceLeave(socket, data.code);
@@ -443,7 +486,7 @@ module.exports = function register(socket, ctx) {
   });
 
   // ── Voice kick ──────────────────────────────────────────
-  socket.on('voice-kick', (data) => {
+  on('voice-kick', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8)) return;
     if (!isInt(data.userId)) return;
@@ -455,18 +498,28 @@ module.exports = function register(socket, ctx) {
     const target = voiceRoom.get(data.userId);
     if (!target) return socket.emit('error-msg', 'User is not in voice');
 
-    const kickCh = db.prepare('SELECT id FROM channels WHERE code = ?').get(data.code);
-    const channelId = kickCh ? kickCh.id : null;
-    if (!socket.user.isAdmin && !userHasPermission(socket.user.id, 'kick_user', channelId)) {
-      return socket.emit('error-msg', 'You don\'t have permission to kick users from voice');
-    }
+    return checked(function* (tx) {
+      const perms = pg ? createPermissions(tx) : ctx;
+      const channel = yield tx.prepare('SELECT id, name FROM channels WHERE code = ?').get(data.code);
+      const channelId = channel ? channel.id : null;
+      if (!socket.user.isAdmin && !(yield perms.userHasPermission(socket.user.id, 'kick_user', channelId))) {
+        return { refusal: 'You don\'t have permission to kick users from voice' };
+      }
+      const myLevel = yield perms.getUserEffectiveLevel(socket.user.id, channelId);
+      const targetLevel = yield perms.getUserEffectiveLevel(data.userId, channelId);
+      return targetLevel >= myLevel ? { refusal: 'You can\'t kick a user with equal or higher rank' } : { channel };
+    }, ({ refusal, channel }) => {
+      if (refusal) return socket.emit('error-msg', refusal);
+      // Either of them can have left while PostgreSQL checked.
+      const room = voiceUsers.get(data.code);
+      if (!room?.has(socket.user.id)) return;
+      const entry = room.get(data.userId);
+      if (!entry) return socket.emit('error-msg', 'User is not in voice');
+      return kickFromCall(data, room, entry, channel);
+    });
+  });
 
-    const myLevel = getUserEffectiveLevel(socket.user.id, channelId);
-    const targetLevel = getUserEffectiveLevel(data.userId, channelId);
-    if (targetLevel >= myLevel) {
-      return socket.emit('error-msg', 'You can\'t kick a user with equal or higher rank');
-    }
-
+  function kickFromCall(data, voiceRoom, target, channel) {
     if (target.isBot) botAudioManager?.stopWebhook(-Number(data.userId));
     voiceRoom.delete(data.userId);
     // In a relayed call, stop sending the call to them right now.
@@ -505,16 +558,15 @@ module.exports = function register(socket, ctx) {
     broadcastVoiceUsers(data.code);
     broadcastStreamInfo(data.code);
     if (typeof ctx.logAudit === 'function') {
-      const vch = channelId ? db.prepare('SELECT name FROM channels WHERE id = ?').get(channelId) : null;
       ctx.logAudit({ actor: socket.user, action: 'voice_kick',
         target_type: 'user', target_id: data.userId, target_name: target.username,
-        details: { channel: vch ? vch.name : null } });
+        details: { channel: channel ? channel.name : null } });
     }
     socket.emit('error-msg', `Kicked ${target.username} from voice`);
-  });
+  }
 
   // ── Screen sharing ──────────────────────────────────────
-  socket.on('screen-share-started', (data, callback) => {
+  onSqlite('screen-share-started', (data, callback) => {
     const acknowledge = response => {
       if (typeof callback === 'function') callback(response);
     };
@@ -564,7 +616,7 @@ module.exports = function register(socket, ctx) {
     acknowledge({ ok: true, viewerIds: [] });
   });
 
-  socket.on('screen-share-stopped', (data, callback) => {
+  onSqlite('screen-share-stopped', (data, callback) => {
     const acknowledge = ok => {
       if (typeof callback === 'function') callback({ ok });
     };
@@ -598,7 +650,7 @@ module.exports = function register(socket, ctx) {
   // (audio works but video stays black, or no tracks arrived after
   // screen-share-started fired). The server forwards a renegotiate-screen
   // to the sharer, which re-issues an offer for that specific peer.
-  socket.on('request-screen-renegotiate', (data) => {
+  onSqlite('request-screen-renegotiate', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8)) return;
     if (!isInt(data.sharerId)) return;
@@ -614,7 +666,7 @@ module.exports = function register(socket, ctx) {
     });
   });
 
-  socket.on('request-video-keyframe', (data) => {
+  onSqlite('request-video-keyframe', (data) => {
     if (!data || typeof data !== 'object' || !isString(data.code, 8, 8) || !isInt(data.sharerId)) return;
     const voiceRoom = voiceUsers.get(data.code);
     if (!voiceRoom || !voiceRoom.has(socket.user.id)) return;
@@ -625,7 +677,7 @@ module.exports = function register(socket, ctx) {
   });
 
   // ── Webcam ─────────────────────────────────────────────────
-  socket.on('webcam-started', (data) => {
+  onSqlite('webcam-started', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8)) return;
     const voiceRoom = voiceUsers.get(data.code);
@@ -656,7 +708,7 @@ module.exports = function register(socket, ctx) {
     }
   });
 
-  socket.on('webcam-stopped', (data) => {
+  onSqlite('webcam-stopped', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8)) return;
     const voiceRoom = voiceUsers.get(data.code);
@@ -685,7 +737,7 @@ module.exports = function register(socket, ctx) {
   });
 
   // ── Stream viewer tracking ──────────────────────────────
-  socket.on('stream-watch', (data) => {
+  onSqlite('stream-watch', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8)) return;
     if (!isInt(data.sharerId)) return;
@@ -702,7 +754,7 @@ module.exports = function register(socket, ctx) {
     }
   });
 
-  socket.on('stream-unwatch', (data) => {
+  onSqlite('stream-unwatch', (data) => {
     if (!data || typeof data !== 'object') return;
     if (!isString(data.code, 8, 8)) return;
     if (!isInt(data.sharerId)) return;
@@ -720,14 +772,14 @@ module.exports = function register(socket, ctx) {
   });
 
   // ── Voice state ─────────────────────────────────────────
-  socket.on('request-online-users', (data) => {
+  onSqlite('request-online-users', (data) => {
     if (!data || typeof data !== 'object') return;
     const code = typeof data.code === 'string' ? data.code.trim() : '';
     if (!code || !/^[a-f0-9]{8}$/i.test(code)) return;
     emitOnlineUsers(code);
   });
 
-  socket.on('request-voice-users', (data) => {
+  onSqlite('request-voice-users', (data) => {
     if (!data || typeof data !== 'object') return;
     const code = typeof data.code === 'string' ? data.code.trim() : '';
     if (!code || !/^[a-f0-9]{8}$/i.test(code)) return;
@@ -779,7 +831,7 @@ module.exports = function register(socket, ctx) {
       // voice-existing-users so they (re-)negotiate RTCPeerConnections
       // with anyone who's in the room.
       try {
-        const vch = db.prepare('SELECT id, voice_enabled FROM channels WHERE code = ?').get(code);
+        const vch = db.prepare(VOICE_CHANNEL).get(code);
         if (!vch) {
           console.warn(`[VoiceDiag] PROACTIVE HEAL skipped: channel ${code} not in DB; signalling client to clean up.`);
           socket.emit('voice-channel-gone', { code });
@@ -791,7 +843,7 @@ module.exports = function register(socket, ctx) {
           const vMember = db.prepare(
             'SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?'
           ).get(vch.id, socket.user.id);
-          const healRefusal = vMember ? voiceEntryRefusal(code, vch.id) : null;
+          const healRefusal = vMember ? runSync(reentryRefusal(db, vch)) || fullRefusal(code, vch, false) : null;
           if (!vMember) {
             console.warn(`[VoiceDiag] PROACTIVE HEAL skipped: ${socket.user.username} is not a member of channel ${code}; signalling client to clean up.`);
             socket.emit('voice-channel-gone', { code });
@@ -859,7 +911,7 @@ module.exports = function register(socket, ctx) {
     socket.emit('voice-users-update', { channelCode: code, users });
   });
 
-  socket.on('voice-mute-state', (data) => {
+  on('voice-mute-state', (data) => {
     if (!data || typeof data !== 'object') return;
     const code = typeof data.code === 'string' ? data.code.trim() : '';
     if (!code || !/^[a-f0-9]{8}$/i.test(code)) return;
@@ -870,7 +922,7 @@ module.exports = function register(socket, ctx) {
     broadcastVoiceUsers(code);
   });
 
-  socket.on('voice-speaking', (data) => {
+  on('voice-speaking', (data) => {
     if (!data || typeof data !== 'object') return;
     for (const [code, room] of voiceUsers) {
       if (room.has(socket.user.id)) {
@@ -883,9 +935,10 @@ module.exports = function register(socket, ctx) {
     }
   });
 
-  socket.on('voice-activity', () => {
+  on('voice-activity', () => {
     touchVoiceActivity(socket.user.id);
     if (socket.user.status === 'away') {
+      if (pg) return ctx.backFromAway(socket);
       try {
         db.prepare('UPDATE users SET status = ? WHERE id = ?').run('online', socket.user.id);
         socket.user.status = 'online';
@@ -900,7 +953,7 @@ module.exports = function register(socket, ctx) {
     }
   });
 
-  socket.on('voice-deafen-state', (data) => {
+  on('voice-deafen-state', (data) => {
     if (!data || typeof data !== 'object') return;
     const code = typeof data.code === 'string' ? data.code.trim() : '';
     if (!code || !/^[a-f0-9]{8}$/i.test(code)) return;
@@ -911,7 +964,7 @@ module.exports = function register(socket, ctx) {
   });
 
   // ── Voice rejoin (after reconnect) ──────────────────────
-  socket.on('voice-rejoin', (data) => {
+  on('voice-rejoin', (data) => {
     // VERY top-of-handler log so we can prove the event reached us, and
     // catch every silent early-return below.
     console.log(`[VoiceDiag] voice-rejoin RECEIVED from ${socket.user?.username} (id=${socket.user?.id}) socket=${socket.id} data=${JSON.stringify(data)}`);
@@ -926,36 +979,25 @@ module.exports = function register(socket, ctx) {
       return;
     }
 
-    const vch = db.prepare('SELECT id, voice_enabled FROM channels WHERE code = ?').get(code);
-    if (!vch) {
-      console.warn(`[VoiceDiag] voice-rejoin REJECTED: channel ${code} not in DB (user=${socket.user.username}). Telling client channel is gone so it can clean local state.`);
-      // Break the infinite watchdog/self-heal loop: tell the client the
-      // channel no longer exists so it stops thinking it's in voice.
+    return checked(function* (tx) {
+      const channel = yield tx.prepare(VOICE_CHANNEL).get(code);
+      if (!channel) return { reason: 'channel not in DB' };
+      if (channel.voice_enabled === 0) return { refusal: 'Voice is disabled in this channel' };
+      if (!(yield* isMember(tx, channel.id))) return { reason: 'not a channel member' };
+      const refusal = yield* reentryRefusal(tx, channel);
+      return refusal ? { refusal } : { channel };
+    }, found => {
+      const refusal = found.refusal || (found.channel && fullRefusal(code, found.channel, false));
+      if (found.channel && !refusal) return rejoinCall(code, found.channel);
+      console.warn(`[VoiceDiag] voice-rejoin REJECTED for ${socket.user.username} (id=${socket.user.id}) on ${code}: ${refusal || found.reason}`);
+      if (refusal) socket.emit('error-msg', refusal);
+      // Break the infinite watchdog/self-heal loop: tell the client its call
+      // is over so it stops thinking it's in voice.
       socket.emit('voice-channel-gone', { code });
-      return;
-    }
-    if (vch.voice_enabled === 0) {
-      console.warn(`[VoiceDiag] voice-rejoin REJECTED: voice disabled in channel ${code} (user=${socket.user.username}).`);
-      socket.emit('error-msg', 'Voice is disabled in this channel');
-      socket.emit('voice-channel-gone', { code });
-      return;
-    }
-    const vMember = db.prepare(
-      'SELECT 1 FROM channel_members WHERE channel_id = ? AND user_id = ?'
-    ).get(vch.id, socket.user.id);
-    if (!vMember) {
-      console.warn(`[VoiceDiag] voice-rejoin from ${socket.user.username} (id=${socket.user.id}) on ${code} REJECTED: not a channel member`);
-      socket.emit('voice-channel-gone', { code });
-      return;
-    }
-    const rejoinRefusal = voiceEntryRefusal(code, vch.id);
-    if (rejoinRefusal) {
-      console.warn(`[VoiceDiag] voice-rejoin REJECTED for ${socket.user.username} on ${code}: ${rejoinRefusal}`);
-      socket.emit('error-msg', rejoinRefusal);
-      socket.emit('voice-channel-gone', { code });
-      return;
-    }
+    });
+  });
 
+  function rejoinCall(code, channel) {
     if (pendingTempDelete?.has(code)) {
       clearTimeout(pendingTempDelete.get(code));
       pendingTempDelete.delete(code);
@@ -986,11 +1028,10 @@ module.exports = function register(socket, ctx) {
         // they never saw us leave, so they don't need to renegotiate.
         const existingUsers = Array.from(voiceUsers.get(code).values())
           .filter(u => u.id !== socket.user.id);
-        const vchSettings = db.prepare('SELECT voice_bitrate FROM channels WHERE code = ?').get(code);
         socket.emit('voice-existing-users', {
           channelCode: code,
           users: existingUsers.map(serializeVoicePeer),
-          voiceBitrate: vchSettings ? (vchSettings.voice_bitrate || 0) : 0,
+          voiceBitrate: channel.voice_bitrate || 0,
           transport: callKind(code),
           // Hint to the client: skip building new RTCPeerConnections;
           // existing ones from before the blip are still live.
@@ -1025,11 +1066,10 @@ module.exports = function register(socket, ctx) {
       console.log(`[VoiceDiag] voice-rejoin NO-OP (already bound on same socket) for ${socket.user.username} on ${code}`);
       const existingUsers = Array.from(voiceUsers.get(code).values())
         .filter(u => u.id !== socket.user.id);
-      const vchSettings = db.prepare('SELECT voice_bitrate FROM channels WHERE code = ?').get(code);
       socket.emit('voice-existing-users', {
         channelCode: code,
         users: existingUsers.map(serializeVoicePeer),
-        voiceBitrate: vchSettings ? (vchSettings.voice_bitrate || 0) : 0,
+        voiceBitrate: channel.voice_bitrate || 0,
         transport: callKind(code),
         skipRenegotiate: true,
         rejoin: true
@@ -1103,11 +1143,10 @@ module.exports = function register(socket, ctx) {
     const existingUsers = Array.from(voiceUsers.get(code).values())
       .filter(u => u.id !== socket.user.id);
 
-    const vchSettings = db.prepare('SELECT voice_bitrate FROM channels WHERE code = ?').get(code);
     socket.emit('voice-existing-users', {
       channelCode: code,
       users: existingUsers.map(serializeVoicePeer),
-      voiceBitrate: vchSettings ? (vchSettings.voice_bitrate || 0) : 0,
+      voiceBitrate: channel.voice_bitrate || 0,
       transport: callKind(code),
       rejoin: true
     });
@@ -1121,64 +1160,11 @@ module.exports = function register(socket, ctx) {
 
     broadcastVoiceUsers(code);
     broadcastStreamInfo(code);
-
-    const music = activeMusic.get(code);
-    if (music) {
-      socket.emit('music-shared', {
-        userId: music.userId,
-        username: music.username,
-        url: music.url,
-        title: music.title,
-        trackId: music.id,
-        channelCode: code,
-        resolvedFrom: music.resolvedFrom,
-        syncState: getActiveMusicSyncState(music)
-      });
-    }
-    socket.emit('music-queue-update', getMusicQueuePayload(code));
-    sendCurrentBotAudio(code);
-
-    const sharers = activeScreenSharers.get(code);
-    emitActiveScreenSnapshot(code);
-    if (sharers && sharers.size > 0) {
-      setTimeout(() => {
-        for (const sharerId of sharers) {
-          const sharerInfo = voiceUsers.get(code)?.get(sharerId);
-          if (sharerInfo) {
-            io.to(sharerInfo.socketId).emit('renegotiate-screen', {
-              targetUserId: socket.user.id,
-              channelCode: code
-            });
-          }
-        }
-      }, 2000);
-    }
-
-    const camUsers = activeWebcamUsers.get(code);
-    if (camUsers && camUsers.size > 0) {
-      socket.emit('active-webcam-users', {
-        channelCode: code,
-        users: Array.from(camUsers).map(uid => {
-          const u = voiceUsers.get(code)?.get(uid);
-          return u ? { id: uid, username: u.username, streamId: activeWebcamStreamIds.get(code)?.get(uid) || null } : null;
-        }).filter(Boolean)
-      });
-      setTimeout(() => {
-        for (const camUserId of camUsers) {
-          const camUserInfo = voiceUsers.get(code)?.get(camUserId);
-          if (camUserInfo) {
-            io.to(camUserInfo.socketId).emit('renegotiate-webcam', {
-              targetUserId: socket.user.id,
-              channelCode: code
-            });
-          }
-        }
-      }, 2500);
-    }
-  });
+    sendLiveMedia(code);
+  }
 
   // ── Voice counts / channel members ──────────────────────
-  socket.on('get-voice-counts', () => {
+  onSqlite('get-voice-counts', () => {
     // Prune ghost entries first so the requesting client doesn't replace
     // an already-clean sidebar with a stale snapshot. If pruning actually
     // removed users, also rebroadcast the fresh roster so every other
@@ -1199,7 +1185,7 @@ module.exports = function register(socket, ctx) {
     }
   });
 
-  socket.on('get-channel-members', (data) => {
+  onSqlite('get-channel-members', (data) => {
     if (!data || typeof data !== 'object') return;
     const code = typeof data.code === 'string' ? data.code.trim() : '';
     if (!code || !/^[a-f0-9]{8}$/i.test(code)) return;

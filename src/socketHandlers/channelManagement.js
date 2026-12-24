@@ -64,7 +64,8 @@ function emitRoom(io, code, audience, event, payload) {
 }
 
 function forgetRoom(ctx, code) {
-  if (ctx.forgetRoom) ctx.forgetRoom(code);
+  const forget = ctx.forgetRoom || ctx.state?.forgetRoom;
+  if (forget) forget(code);
   else clearChannelRuntimeState(ctx.state, code);
 }
 
@@ -256,4 +257,4 @@ function registerChannelManagement(socket, ctx, { action, canReach, auditSetting
   }, { acknowledge: true });
 }
 
-module.exports = { registerChannelManagement, notifyExpiry, emitRoom };
+module.exports = { registerChannelManagement, notifyExpiry, emitRoom, forgetRoom };
