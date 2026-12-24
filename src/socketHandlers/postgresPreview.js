@@ -38,6 +38,9 @@ const { notifyExpiry } = require('./channelManagement');
 const registerChannelStructure = require('./channelStructure');
 const registerModCases = require('./modCases');
 const registerModerationReview = require('./moderationReview');
+const registerRoleGiving = require('./roleGiving');
+const registerPermExceptions = require('./permExceptions');
+const createRoleDisplay = require('./postgresRoleDisplay');
 const { timeoutNotices } = require('../staffTimeoutNotice');
 const createReadPositions = require('../db/readPositions');
 const automod = require('../automod');
@@ -141,6 +144,10 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
 
   const floods = new Map();
   const moderation = { io, db, timeoutChanges: new Map(), notifyStaffOfTimeout };
+  const roleGiving = {
+    db, logAudit, roleChanges: new Map(),
+    showRoleChange: createRoleDisplay({ io, db, permissions, presence, viewers, currentAccount, sendChannelList }),
+  };
   const settings = async () => Object.fromEntries((await db.prepare('SELECT key, value FROM server_settings').all()).map(row => [row.key, row.value]));
   io.use(async (socket, next) => {
     try {
@@ -405,6 +412,8 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     }, on);
     registerModCases(socket, moderation, on);
     registerModerationReview(socket, moderation, on);
+    registerRoleGiving(socket, roleGiving, on);
+    registerPermExceptions(socket, roleGiving, on);
     registerForumVotes(socket, forumVotes, on);
     registerForumUnread(socket, { io, db }, on);
     registerForumTopics(socket, { io, db, logAudit, postingChecks: posting.postingChecks }, on);

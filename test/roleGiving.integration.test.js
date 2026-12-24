@@ -120,7 +120,9 @@ onBothServers('who may give and take roles', async (t, server) => {
     for (const channelId of [hidden.id, dm.id, 99999]) await refused(M, event, { userId: bob.id, roleId: helper, channelId }, 'Channel not found');
   }
   await refused(A, 'promote-user', { userId: admin.id, roleId: low }, 'Cannot promote yourself');
-  for (const event of ['assign-role', 'promote-user']) await refused(M, event, { userId: bob.id, roleId: 99999 }, 'Role not found');
+  for (const event of ['assign-role', 'promote-user']) {
+    for (const s of [M, A]) await refused(s, event, { userId: bob.id, roleId: 99999 }, 'Role not found');
+  }
   await refused(M, 'revoke-role', { userId: bob.id, roleId: helper }, 'They do not have that role');
   await refused(M, 'revoke-role', { userId: carol.id, roleId: helper, channelId: open.id }, 'They do not have that role');
   await refused(M, 'assign-role', { userId: bob.id, roleId: helper, customLevel: 50 }, 'Custom level must be below your level (50)');
@@ -166,7 +168,7 @@ onBothServers('permissions sent along with a role', async (t, server) => {
   assert.equal(await exceptions(bob), 'kick_user=1 use_tts=0');
   assert.ok((await send(M, ['use_tts'])).success);
   assert.equal(await exceptions(bob), '');
-  assert.ok((await send(A, ['use_tts', 'manage_server'])).success);
+  assert.ok((await send(A, ['use_tts', 'manage_server', 'nonsense'])).success);
   assert.ok((await send(M, ['use_tts', 'kick_user'], channel.id)).success);
   assert.equal(await exceptions(bob), `kick_user=1@${channel.id} manage_server=1`);
   // Without a list the exceptions stay as they are.
@@ -222,6 +224,14 @@ onBothServers('channels that come and go with a role', async (t, server) => {
   assert.ok((await ask(A, 'revoke-role', { userId: bob.id, roleId: watcher })).success);
   await none;
   assert.deepEqual([await isIn(bob, linked), await isIn(bob, kept)], [false, true]);
+
+  // The same through an exception instead of a role.
+  for (const allowed of [true, false]) {
+    const list = lists(allowed);
+    assert.ok((await ask(A, 'set-user-server-perm', { userId: bob.id, permission: 'view_all_channels', allowed })).success);
+    await list;
+    assert.equal(await isIn(bob, linked), allowed);
+  }
 });
 
 onBothServers('exceptions for one person', async (t, server) => {

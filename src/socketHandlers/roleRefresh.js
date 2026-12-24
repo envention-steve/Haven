@@ -5,9 +5,12 @@
 // setupSocketHandlers and shared by the role handlers (roles.js) and server
 // template imports.
 
+const { dropSeeAll } = require('../db/roleGiving');
+const { runSync } = require('../db/transactionSteps');
+
 module.exports = function createRoleRefresh(ctx) {
   const {
-    io, db, state, userHasPermission, getUserEffectiveLevel,
+    io, db, state, getUserEffectiveLevel,
     getUserPermissions, getUserGlobalPermissions, getUserRoles,
     emitOnlineUsers, getEnrichedChannels, onRolesChanged
   } = ctx;
@@ -29,33 +32,17 @@ module.exports = function createRoleRefresh(ctx) {
     }
   }
 
-  // ── Helper: undo view_all_channels auto-joins ───────────
-  // Granting the permission writes a real membership row for every channel, so
-  // losing it has to take those rows back. Without this, demoting a mod leaves
-  // them sitting in every private channel on the server, which is the opposite
-  // of what demoting someone means. No-ops when they still hold the permission
-  // through some other role, and never touches memberships they got another
-  // way. (#5512)
+  // ── Helper: undo view_all_channels auto-joins (#5512) ───
   function syncSeeAllMemberships(userId) {
-    const row = db.prepare('SELECT is_admin FROM users WHERE id = ?').get(userId);
-    if (row && row.is_admin) return;
-    if (userHasPermission(userId, 'view_all_channels')) return;
-
-    const losing = db.prepare(`
-      SELECT c.code FROM channel_members cm
-      JOIN channels c ON c.id = cm.channel_id
-      WHERE cm.user_id = ? AND cm.auto_all_channels = 1
-    `).all(userId);
-    if (!losing.length) return;
-
-    db.prepare('DELETE FROM channel_members WHERE user_id = ? AND auto_all_channels = 1').run(userId);
+    const lost = runSync(dropSeeAll(db, ctx, userId));
+    if (!lost.length) return;
 
     // Leaving the rooms matters as much as the rows do: a socket still in
     // channel:<code> keeps receiving live messages from a channel the user can
     // no longer open.
     for (const [, s] of io.sockets.sockets) {
       if (s.user && s.user.id === userId) {
-        losing.forEach(ch => s.leave(`channel:${ch.code}`));
+        lost.forEach(code => s.leave(`channel:${code}`));
         s.emit('channels-list', getEnrichedChannels(userId, s.user.isAdmin, (room) => s.join(room)));
       }
     }
