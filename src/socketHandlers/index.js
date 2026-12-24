@@ -18,6 +18,9 @@ const HAVEN_VERSION = require('../../package.json').version;
 
 const { sanitizeText, sanitizeSoundName, utcStamp, isString, isInt, isValidUploadPath, sanitizeBorderTransform, parseBorderTransform, cleanHexColor, cleanProfileTheme, profileLinksFromRow, VALID_ROLE_PERMS, filterIdleOnline, maskSpoilers, toReplyContext } = require('./helpers');
 const { socketClientIp } = require('../clientIp');
+const { listUserSessions } = require('../userSessions');
+const recordAddress = require('../db/userAddresses');
+const { runSync } = require('../db/transactionSteps');
 const automod = require('../automod');
 const { pushBody } = require('../pushBody');
 const { resolveSpotifyToYouTube, searchYouTube, fetchYouTubePlaylist, extractYouTubeVideoId, resolveMusicMetadata } = require('./musicResolver');
@@ -821,34 +824,6 @@ function setupSocketHandlers(io, db, opts = {}) {
     });
     dmCalls.sync(code);
   }
-
-  // A user agent is long, spoofable and full of history nobody wants to read.
-  // All this needs to do is let you recognise your own devices well enough to
-  // notice one you do not recognise, so it reduces to browser plus platform.
-  function _describeUserAgent(ua) {
-    if (!ua || typeof ua !== 'string') return 'Unknown device';
-    // The desktop app's user agent also names Chrome, so it is checked first.
-    const browser =
-      /Haven|Electron/i.test(ua)                ? 'Haven Desktop'
-      : /\bEdg\//.test(ua)                      ? 'Edge'
-      : /\bOPR\/|\bOpera\b/.test(ua)            ? 'Opera'
-      : /\bFirefox\//.test(ua)                  ? 'Firefox'
-      : /\bChrome\//.test(ua)                   ? 'Chrome'
-      : /\bSafari\//.test(ua)                   ? 'Safari'
-      : 'Browser';
-    const platform =
-      /\bAndroid\b/.test(ua)                    ? 'Android'
-      : /\biPhone\b|\biPad\b|\biOS\b/.test(ua)  ? 'iOS'
-      : /\bWindows\b/.test(ua)                  ? 'Windows'
-      : /\bMac OS X\b|\bMacintosh\b/.test(ua)   ? 'macOS'
-      : /\bLinux\b/.test(ua)                    ? 'Linux'
-      : '';
-    return platform ? `${browser} on ${platform}` : browser;
-  }
-  const listUserSessions = (userId, currentId) => [...io.of('/').sockets.values()]
-    .filter(s2 => s2.user && s2.user.id === userId)
-    .map(s2 => ({ id: s2.id, current: s2.id === currentId, device: _describeUserAgent(s2.handshake?.headers?.['user-agent'] || ''), ip: socketClientIp(s2), since: s2.handshake?.issued || null }))
-    .sort((a, b) => (b.current - a.current) || ((a.since || 0) - (b.since || 0)));
 
   // ── emitOnlineUsers ─────────────────────────────────────
   // A DM room only got a fresh online list while somebody was looking at it,
@@ -2208,15 +2183,7 @@ function setupSocketHandlers(io, db, opts = {}) {
         // proxy's IP for every account, so a moderator ticking "also ban IP"
         // would have banned the proxy and locked every user out. (v3.42.0)
         const ip = clientIp(socket);
-        if (ip) {
-          db.prepare(`INSERT INTO user_ips (user_id, ip, last_seen) VALUES (?, ?, CURRENT_TIMESTAMP)
-                      ON CONFLICT(user_id, ip) DO UPDATE SET last_seen = CURRENT_TIMESTAMP`)
-            .run(user.id, ip);
-          // Prune to last 5 IPs for this user
-          db.prepare(`DELETE FROM user_ips WHERE user_id = ? AND ip NOT IN (
-                        SELECT ip FROM user_ips WHERE user_id = ? ORDER BY last_seen DESC LIMIT 5
-                      )`).run(user.id, user.id);
-        }
+        if (ip) runSync(recordAddress(db, user.id, ip));
       } catch (err) {
         // Never block the connection, but "also ban IP" will not know this
         // address (throttled, since this runs per connection).
@@ -2315,7 +2282,7 @@ function setupSocketHandlers(io, db, opts = {}) {
     // this is exactly what it says: sockets attached right now. A token with no
     // tab open does not appear here, which is why the list is paired with a
     // revoke that invalidates every token rather than individual rows.
-    socket.on('get-sessions', () => socket.emit('sessions-list', { sessions: listUserSessions(socket.user.id, socket.id) }));
+    socket.on('get-sessions', () => socket.emit('sessions-list', { sessions: listUserSessions(io, socket.user.id, socket.id) }));
 
     // (#5505) Admins get their own room so server-health warnings can reach
     // them without walking every socket. An admin joining mid-problem is told
@@ -2845,7 +2812,7 @@ function setupSocketHandlers(io, db, opts = {}) {
       onReferrerPolicyChange,
       settingEffects, roleRefresh,
       // Per-member upload storage totals (#5521)
-      getUploadUsage, botAudioManager, listUserSessions,
+      getUploadUsage, botAudioManager,
       // Ban-filtered channel roster used by @mention autocomplete
       getMentionableChannelMembers, mentionableMembersFor, sendChannelMembers, memberView,
       // IP-ban cache invalidator (server.js HTTP-side cache)

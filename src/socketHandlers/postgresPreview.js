@@ -3,6 +3,9 @@
 // Explicit migration preview: these handlers use PostgreSQL only. The full
 // SQLite socket runtime keeps its existing atomic write paths and workers.
 const path = require('path');
+const registerBans = require('./bans');
+const recordAddress = require('../db/userAddresses');
+const { socketClientIp } = require('../clientIp');
 const { verifyTokenAsync, generateTokenAsync, generateChannelCode } = require('../auth');
 const createPermissions = require('./asyncPermissions');
 const createChannelLists = require('./channelList');
@@ -43,7 +46,7 @@ const createReadPositions = require('../db/readPositions');
 const automod = require('../automod');
 const THEMES_DIR = path.join(__dirname, '..', '..', 'themes');
 
-function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
+function setupPostgresPreview(io, db, { isIpBanned = () => false, invalidateIpBanCache } = {}) {
   const permissions = createPermissions(db);
   const readPositions = createReadPositions(db);
   const presence = createPostgresPresence(io, db, permissions);
@@ -144,7 +147,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
   const settings = async () => Object.fromEntries((await db.prepare('SELECT key, value FROM server_settings').all()).map(row => [row.key, row.value]));
   io.use(async (socket, next) => {
     try {
-      if (isIpBanned(socket.handshake.address)) return next(new Error('Your IP has been banned from this server'));
+      if (isIpBanned(socketClientIp(socket))) return next(new Error('Your IP has been banned from this server'));
       const decoded = await verifyTokenAsync(socket.handshake.auth?.token, { allowBanned: true });
       if (!decoded) return next(new Error('Invalid token'));
       const row = await db.prepare('SELECT * FROM users WHERE id = ?').get(decoded.id);
@@ -162,6 +165,11 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
         bio: row.bio || '', profileLinks: profileLinksFromRow(row.profile_links), birthday: row.birthday || null, birthdaySetAt: row.birthday_set_at || null,
         birthdayHideYear: row.birthday_hide_year !== 0, birthdayHidden: row.birthday_hidden !== 0,
       };
+      const ip = socketClientIp(socket);
+      if (ip) {
+        await runAsync(recordAddress(db, row.id, ip))
+          .catch(err => console.warn('[postgres-preview] user IP record failed:', err.code || err.message));
+      }
       next();
     } catch (err) {
       console.warn('[postgres-preview] socket authentication failed:', err.code || err.message);
@@ -174,6 +182,26 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     if (!account || account.username !== socket.user.username || !await verifyTokenAsync(socket.sessionToken) ||
         await db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(socket.user.id)) return null;
     return account;
+  }
+
+  // A banned member leaves the online list and member list of their rooms.
+  async function memberBanned(userId) {
+    try {
+      const rooms = await db.prepare(`SELECT c.id, c.code, c.is_dm, c.role_gate FROM channel_members cm
+        JOIN channels c ON c.id = cm.channel_id WHERE cm.user_id = ?`).all(userId);
+      for (const room of rooms) {
+        await presence.emitMembers(room.code);
+        const ids = room.is_dm ? [] : await roomAudience(db, room);
+        if (ids.length) io.to(ids).emit('channel-members', { channelCode: room.code, members: await memberNames(room) });
+      }
+    } catch (err) {
+      console.warn('[postgres-preview] member list refresh failed:', err.code || err.message);
+    }
+  }
+
+  async function memberNames(room) {
+    const rows = await channelMembers(db, room, permissions);
+    return rows.map(({ id, username, loginName, birthday }) => ({ id, username, loginName, birthday }));
   }
 
   async function notifyStaffOfTimeout(notice) {
@@ -311,9 +339,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     });
     on('get-channel-members', async data => {
       const ch = await accessible(socket, data?.code);
-      const rows = await channelMembers(db, ch, permissions);
-      const members = rows.map(({ id, username, loginName, birthday }) => ({ id, username, loginName, birthday }));
-      socket.emit('channel-members', { channelCode: ch.code, members });
+      socket.emit('channel-members', { channelCode: ch.code, members: await memberNames(ch) });
     });
     on('set-status', data => presence.setStatus(socket, data));
     on('start-dm', data => posting.startDm(socket, data));
@@ -404,6 +430,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
       creationTopicRefusal: posting.creationTopicRefusal,
     }, on);
     registerModCases(socket, moderation, on);
+    registerBans(socket, { ...moderation, invalidateIpBanCache, memberBanned }, on);
     registerModerationReview(socket, moderation, on);
     registerForumVotes(socket, forumVotes, on);
     registerForumUnread(socket, { io, db }, on);
@@ -424,6 +451,13 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
     // Install handlers before sending the initial session. The browser may
     // immediately start key setup and emit its initial batch of reads.
     queue = queue.then(async () => {
+      // A ban or sign-out saved after the checks above found no connection
+      // here to close yet.
+      if (isIpBanned(socketClientIp(socket)) || !await currentAccount(socket)) {
+        socket.emit('session-invalidated');
+        socket.disconnect(true);
+        return;
+      }
       const user = socket.user;
       const roles = await permissions.getUserRoles(user.id);
       const nicknames = await db.prepare('SELECT target_id, nickname FROM user_nicknames WHERE owner_id = ?').all(user.id);

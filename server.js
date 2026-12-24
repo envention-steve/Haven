@@ -424,9 +424,14 @@ app.set('trust proxy', trustProxySetting());
 // those two never compared equal and bans silently only half-applied.
 const _clientIp = require('./src/clientIp');
 let _ipBanCache = { set: new Set(), cidrs: [], expires: 0 };
+// PostgreSQL reads can overlap: an answer older than the one in use is dropped.
+let _ipBanReads = 0, _ipBanReadInUse = 0;
 function _refreshIpBanCache() {
   const current = require('./src/database').getDb();
+  const read = ++_ipBanReads;
   if (current?.kind === 'postgres') return current.prepare('SELECT ip FROM ip_bans').all().then(rows => {
+    if (read < _ipBanReadInUse) return;
+    _ipBanReadInUse = read;
     const set = new Set(), cidrs = [];
     for (const row of rows) {
       if (!row.ip) continue;
@@ -456,7 +461,11 @@ function _refreshIpBanCache() {
     _ipBanCache = { ..._ipBanCache, expires: Date.now() + 5000 };
   }
 }
-function invalidateIpBanCache() { _ipBanCache.expires = 0; }
+// On PostgreSQL this resolves once the new list is in use.
+function invalidateIpBanCache() {
+  if (require('./src/database').getDb()?.kind === 'postgres') return _refreshIpBanCache();
+  _ipBanCache.expires = 0;
+}
 function isIpBanned(ip) {
   if (!ip) return false;
   if (Date.now() > _ipBanCache.expires) _refreshIpBanCache();
@@ -3096,7 +3105,7 @@ if (postgresPreview) {
   await _refreshIpBanCache();
   app.set('io', io);
   setFcmAdminEnabled(false);
-  socketRuntime = require('./src/socketHandlers/postgresPreview').setupPostgresPreview(io, db, { isIpBanned });
+  socketRuntime = require('./src/socketHandlers/postgresPreview').setupPostgresPreview(io, db, { isIpBanned, invalidateIpBanCache });
   require('./src/httpAudit').setAuditSink(socketRuntime.logAudit);
 } else {
 // ── Admin password reset (one-time, from .env) ───────────

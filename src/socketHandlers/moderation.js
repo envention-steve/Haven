@@ -6,9 +6,9 @@ const { clearChannelRuntimeState } = require('../channelRotation');
 const { ipBanRefusal } = require('../ipBanGuard');
 const { deletableSql } = require('../protectedMessages');
 const { scrubUserMessages } = require('../scrubMessages');
-const { revokeSessions, forgetSession } = require('../auth');
 const { dropChannelRoles } = require('../channelMemberRemoval');
 const registerModerationReview = require('./moderationReview');
+const registerBans = require('./bans');
 
 // A scrub or purge leaves protected messages, and thread heads holding one,
 // as they are (src/protectedMessages.js).
@@ -42,12 +42,32 @@ function bulkRemoveDetails(summary, accounts) {
 
 module.exports = function register(socket, ctx) {
   registerModerationReview(socket, ctx);
+  registerBans(socket, { ...ctx, memberBanned });
   const { io, db, state, userHasPermission, getUserEffectiveLevel,
           emitOnlineUsers, broadcastVoiceUsers, getEnrichedChannels, logAudit,
           invalidateIpBanCache, sendChannelMembers, handleVoiceLeave, messageLog } = ctx;
   const { channelUsers, voiceUsers } = state;
   const _audit = (typeof logAudit === 'function') ? logAudit : () => {};
   const _invalidateIpCache = (typeof invalidateIpBanCache === 'function') ? invalidateIpBanCache : () => {};
+
+  // A banned member leaves every online list and member list. Clients cache
+  // the member list per channel and only refetch on a channel switch, so
+  // without this push the name stayed in @mention autocomplete for everyone
+  // already sitting in the channel. One query per channel covers the room;
+  // someone who may not see the members gets only themselves (#5931).
+  function memberBanned(userId) {
+    for (const [code] of channelUsers) emitOnlineUsers(code);
+    try {
+      const affected = db.prepare(`
+        SELECT c.id, c.code, c.is_dm FROM channel_members cm
+        JOIN channels c ON c.id = cm.channel_id
+        WHERE cm.user_id = ? AND c.is_dm = 0
+      `).all(userId);
+      for (const ch of affected) sendChannelMembers(ch);
+    } catch (err) {
+      console.warn('[ban] member list refresh failed:', err.message);
+    }
+  }
 
   // Helper: run an UPDATE only if the target table exists (avoids crash on
   // tables that haven't been created yet, e.g. uploads, channel_emojis).
@@ -152,15 +172,6 @@ module.exports = function register(socket, ctx) {
     messageLog?.deleted(logged, { id: socket.user.id, username: socket.user.username }, 'account_removed');
   }
   ctx.removeAccount = removeAccount;
-
-  // Whether this person could undo a ban placed by that one: an admin's
-  // stands, as does one from someone of equal or higher rank. The same rule
-  // as unban-user and the HTTP routes (modMayUndo in server.js).
-  function mayUndo(placedBy) {
-    if (socket.user.isAdmin || !placedBy || placedBy === socket.user.id) return true;
-    if (db.prepare('SELECT is_admin FROM users WHERE id = ?').get(placedBy)?.is_admin) return false;
-    return getUserEffectiveLevel(placedBy) < getUserEffectiveLevel(socket.user.id);
-  }
 
   // ── Kick user ───────────────────────────────────────────
   socket.on('kick-user', async (data) => {
@@ -319,212 +330,6 @@ module.exports = function register(socket, ctx) {
       console.error('Scrub messages failed:', err);
       cb({ error: 'Failed to remove their messages' });
     }
-  });
-
-  const sessionsTarget = (data) => {
-    if (!data || typeof data !== 'object' || !isInt(data.userId)) return { error: 'Invalid request' };
-    if (!socket.user.isAdmin && !userHasPermission(socket.user.id, 'ban_user')) return { error: 'You don\'t have permission to manage sessions' };
-    if (data.userId === socket.user.id) return { error: 'Use Settings > Sessions for your own sessions' };
-    const target = db.prepare('SELECT id, COALESCE(display_name, username) AS name, is_admin, is_bot FROM users WHERE id = ?').get(data.userId);
-    return !target ? { error: 'User not found' }
-      : target.is_bot ? { error: 'Bots have no sessions' }
-      : !socket.user.isAdmin && (target.is_admin || getUserEffectiveLevel(target.id) >= getUserEffectiveLevel(socket.user.id)) ? { error: 'You can\'t do that to someone of equal or higher rank' }
-      : { target };
-  };
-  socket.on('get-member-sessions', (data, cb) => {
-    if (typeof cb !== 'function') return;
-    const r = sessionsTarget(data);
-    cb(r.error ? { error: r.error } : { sessions: ctx.listUserSessions(r.target.id, null).map(({ ip, ...rest }) => rest) });
-  });
-  socket.on('revoke-member-sessions', (data, cb) => {
-    if (typeof cb !== 'function') return;
-    const r = sessionsTarget(data);
-    if (r.error) return cb({ error: r.error });
-    const open = ctx.listUserSessions(r.target.id, null).length;
-    revokeSessions(r.target.id);
-    for (const [, s] of io.sockets.sockets) if (s.user && s.user.id === r.target.id) { s.emit('force-logout', { reason: 'sessions_revoked' }); s.disconnect(true); }
-    _audit({ actor: socket.user, action: 'user_sessions_revoke', target_type: 'user', target_id: r.target.id, target_name: r.target.name, details: { sessions: open } });
-    cb({ ok: true, closed: open });
-  });
-  // ── Ban user ────────────────────────────────────────────
-  // The callback is optional: the app reads the error-msg toasts, and a bot
-  // gets { success, ipBanned, warning? } or { error } back.
-  socket.on('ban-user', (data, callback) => {
-    const cb = typeof callback === 'function' ? callback : () => {};
-    const refuse = (msg) => { socket.emit('error-msg', msg); cb({ error: msg }); };
-    if (!data || typeof data !== 'object') return cb({ error: 'Invalid request' });
-    if (!socket.user.isAdmin && !userHasPermission(socket.user.id, 'ban_user')) {
-      return refuse('You don\'t have permission to ban users');
-    }
-    if (!isInt(data.userId)) return cb({ error: 'Invalid request' });
-    if (data.userId === socket.user.id) {
-      return refuse('You can\'t ban yourself');
-    }
-
-    const targetRow = db.prepare('SELECT is_admin FROM users WHERE id = ?').get(data.userId);
-    if (targetRow && targetRow.is_admin && !socket.user.isAdmin) {
-      return refuse('You cannot ban an admin');
-    }
-
-    if (!socket.user.isAdmin) {
-      const myLevel = getUserEffectiveLevel(socket.user.id);
-      const targetLevel = getUserEffectiveLevel(data.userId);
-      if (targetLevel >= myLevel) {
-        return refuse('You can\'t ban a user with equal or higher rank');
-      }
-    }
-
-    const reason = typeof data.reason === 'string' ? data.reason.trim().slice(0, 200) : '';
-
-    const targetUser = db.prepare('SELECT id, COALESCE(display_name, username) as username FROM users WHERE id = ?').get(data.userId);
-    if (!targetUser) return refuse('User not found');
-    // Banning again takes over the ban, and with it who may lift it.
-    const priorBan = db.prepare('SELECT banned_by FROM bans WHERE user_id = ?').get(data.userId);
-    if (priorBan && !mayUndo(priorBan.banned_by)) return refuse('That ban was placed by an admin or by someone of equal or higher rank');
-
-    try {
-      db.prepare(
-        'INSERT OR REPLACE INTO bans (user_id, banned_by, reason) VALUES (?, ?, ?)'
-      ).run(data.userId, socket.user.id, reason);
-    } catch (err) {
-      console.error('Ban error:', err);
-      return refuse('Failed to ban user');
-    }
-
-    forgetSession(data.userId); // web requests stop with it, at once
-    for (const [, s] of io.sockets.sockets) {
-      if (s.user && s.user.id === data.userId) {
-        s.emit('banned', { reason });
-        s.disconnect(true);
-      }
-    }
-
-    for (const [code] of channelUsers) {
-      emitOnlineUsers(code);
-    }
-
-    // Clients cache the member list per channel and only refetch on a channel
-    // switch, so without this push the banned name stayed in @mention
-    // autocomplete for everyone already sitting in the channel. One query
-    // per channel covers the room; someone who may not see the members gets
-    // only themselves (#5931).
-    try {
-      const affected = db.prepare(`
-        SELECT c.id, c.code, c.is_dm FROM channel_members cm
-        JOIN channels c ON c.id = cm.channel_id
-        WHERE cm.user_id = ? AND c.is_dm = 0
-      `).all(data.userId);
-      for (const ch of affected) sendChannelMembers(ch);
-    } catch (err) {
-      console.warn('[ban] member list refresh failed:', err.message);
-    }
-
-    // A ban clears what they said in the server's channels. Their DMs and
-    // group DMs belong to the people they talked with, and stay.
-    if (data.scrubMessages) {
-      // The rows go before this returns; the files and the notices follow.
-      scrubUserMessages({ db, io, messageLog }, data.userId, { by: socket.user }).catch((err) => {
-        console.error('Ban scrub failed:', err);
-        socket.emit('error-msg', 'Banned, but their messages could not all be removed');
-      });
-    } else if (data.purgeMessages) {
-      // Replace the user's messages with a placeholder rather than deleting
-      // them. Useful when admins want a visible "this user was banned"
-      // marker in conversation history. Default placeholder is intentionally
-      // simple; admins can override with a custom message per ban.
-      let placeholder = (typeof data.purgeMessage === 'string') ? data.purgeMessage.trim().slice(0, 200) : '';
-      if (!placeholder) placeholder = 'User banned.';
-      // Affected channels (so we can broadcast updates only where needed)
-      const affectedChannels = db.prepare(
-        `SELECT DISTINCT c.code FROM messages m
-         JOIN channels c ON c.id = m.channel_id
-         WHERE m.user_id = ? AND ${SCRUBBABLE} AND c.is_dm = 0`
-      ).all(data.userId).map(r => r.code);
-      // Drop reactions tied to the purged messages (they no longer make sense
-      // with the placeholder body).
-      db.prepare(
-        `DELETE FROM reactions WHERE message_id IN (SELECT m.id FROM messages m WHERE m.user_id = ? AND ${SCRUBBABLE} AND m.channel_id IN (SELECT id FROM channels WHERE is_dm = 0))`
-      ).run(data.userId);
-      // Replace content + clear file metadata so attachments aren't shown.
-      // edited_at gets set so the "edited" tag conveys the change. What
-      // they said is kept for moderators as if it had been deleted.
-      // capture() also takes the replies under each message. Those belong to
-      // other members and stay as they are, so they are not logged as deleted.
-      const snapshot = messageLog?.capture(null, db.prepare(`SELECT m.id FROM messages m WHERE m.user_id = ? AND ${SCRUBBABLE}`).all(data.userId).map(r => r.id));
-      const ownGroups = (snapshot?.groups || [])
-        .map(g => ({ ...g, rows: g.rows.filter(r => r.user_id === data.userId) }))
-        .filter(g => g.rows.length);
-      const logged = ownGroups.length ? { groups: ownGroups } : null;
-      db.prepare(
-        `UPDATE messages
-         SET content = ?, original_name = NULL, edited_at = datetime('now')
-         WHERE id IN (SELECT m.id FROM messages m WHERE m.user_id = ? AND ${SCRUBBABLE} AND m.channel_id IN (SELECT id FROM channels WHERE is_dm = 0))`
-      ).run(placeholder, data.userId);
-      messageLog?.deleted(logged, socket.user, 'scrub');
-      for (const ccode of affectedChannels) {
-        io.to(`channel:${ccode}`).emit('user-messages-purged', {
-          channelCode: ccode,
-          userId: data.userId,
-          placeholder
-        });
-      }
-    }
-
-    socket.emit('error-msg', `Banned ${targetUser.username}`);
-    _audit({ actor: socket.user, action: 'user_ban',
-      target_type: 'user', target_id: data.userId, target_name: targetUser.username,
-      details: { reason, scrubMessages: !!data.scrubMessages, purgeMessages: !!data.purgeMessages, banIp: !!data.banIp } });
-
-    let ipBanned = 0;
-    let warning = null;
-    // Optional: also ban the user's recently-observed IP addresses. Requires
-    // the separate `ban_ip` permission (so a moderator can ban accounts but
-    // not addresses unless explicitly granted). Admins always have it.
-    if (data.banIp) {
-      const canBanIp = socket.user.isAdmin || userHasPermission(socket.user.id, 'ban_ip');
-      if (!canBanIp) {
-        warning = 'IP ban skipped: you don\'t have ban_ip permission';
-        socket.emit('error-msg', warning);
-      } else {
-        try {
-          const ipRows = db.prepare('SELECT ip FROM user_ips WHERE user_id = ? ORDER BY last_seen DESC LIMIT 5').all(data.userId);
-          const ipReason = reason ? `[Linked to ${targetUser.username}] ${reason}` : `Linked to ${targetUser.username}`;
-          const stmt = db.prepare('INSERT OR REPLACE INTO ip_bans (ip, banned_by, reason) VALUES (?, ?, ?)');
-          // Normalise on the way out: rows written before v3.42.0 may still
-          // hold "::ffff:1.2.3.4", which would be stored as a ban the HTTP
-          // gate never matched.
-          const { normalizeIp } = require('../clientIp');
-          let count = 0;
-          const seenIps = new Set();
-          for (const r of ipRows) {
-            const norm = normalizeIp(r.ip);
-            if (!norm || seenIps.has(norm)) continue;
-            seenIps.add(norm);
-            // An address the target shares with staff, or with this machine,
-            // stays open: banning it would lock out more than the target.
-            if (_ipBanRefusal(norm) || _ipBanHeldAbove(norm)) continue;
-            stmt.run(norm, socket.user.id, ipReason.slice(0, 200));
-            count++;
-          }
-          ipBanned = count;
-          if (count > 0) {
-            _invalidateIpCache();
-            socket.emit('error-msg', `Also banned ${count} IP${count === 1 ? '' : 's'} linked to ${targetUser.username}`);
-            _audit({ actor: socket.user, action: 'ip_ban_bulk',
-              target_type: 'user', target_id: data.userId, target_name: targetUser.username,
-              details: { count, reason: ipReason } });
-          } else {
-            warning = `No recorded IPs to ban for ${targetUser.username}`;
-            socket.emit('error-msg', warning);
-          }
-        } catch (err) {
-          console.error('Bulk IP ban error:', err);
-          warning = 'Failed to ban linked IPs';
-          socket.emit('error-msg', warning);
-        }
-      }
-    }
-    cb({ success: true, ipBanned, ...(warning && { warning }) });
   });
 
   // ── Delete user (admin purge) ───────────────────────────
@@ -855,147 +660,6 @@ module.exports = function register(socket, ctx) {
       target_type: 'user', target_id: uid, details: { userId: uid, username: socket.user.username, scrubMessages } });
     cb({ success: true });
     socket.disconnect(true);
-  });
-
-  // ── IP bans (v3.20.0) ───────────────────────────────────
-  // Gated on the separate `ban_ip` permission (admins always have it).
-  function _canBanIp() {
-    return socket.user.isAdmin || userHasPermission(socket.user.id, 'ban_ip');
-  }
-
-  // Why an IP ban may not go in, or null. A ban that covers this machine, the
-  // person placing it, or anyone ranked at or above them locks out the people
-  // who would have to lift it, and one wide enough (0.0.0.0/0) locked out the
-  // whole server, the admin included. The widest range is /16 (IPv4) or /48
-  // (IPv6) for a moderator and /8 or /32 for the admin.
-  function _ipBanRefusal(entry) {
-    const { socketClientIp, isIPv4 } = require('../clientIp');
-    const slash = entry.indexOf('/');
-    if (slash !== -1) {
-      const v4 = isIPv4(entry.slice(0, slash));
-      const widest = socket.user.isAdmin ? (v4 ? 8 : 32) : (v4 ? 16 : 48);
-      if (parseInt(entry.slice(slash + 1), 10) < widest) {
-        return `That range is too wide. The widest you can ban is /${widest}.`;
-      }
-    }
-    // Staff who have used an address in the range. The admin may ban anyone
-    // but themselves; a moderator nobody at or above their own rank.
-    return ipBanRefusal(db, entry, {
-      getUserEffectiveLevel,
-      actorId: socket.user.id,
-      actorIp: socketClientIp(socket),
-      protectAdmins: !socket.user.isAdmin,
-      protectLevel: socket.user.isAdmin ? Infinity : getUserEffectiveLevel(socket.user.id),
-    });
-  }
-
-  // Placing a ban again takes it over, so one this person could not lift is
-  // not theirs to place again either.
-  function _ipBanHeldAbove(ip) {
-    const prior = db.prepare('SELECT banned_by FROM ip_bans WHERE ip = ?').get(ip);
-    return !!prior && !mayUndo(prior.banned_by);
-  }
-
-  // Validation and canonicalisation now live in src/clientIp.js so that the
-  // ban gates, the user_ips recorder and this handler all agree on what an
-  // address is. v3.42.0 also accepts CIDR ranges: a single IPv6 subscriber is
-  // routinely handed an entire /64, so banning one address of theirs used to
-  // accomplish nothing at all.
-  const { normalizeIp, isValidIpOrCidr } = require('../clientIp');
-
-  // Preserve the prefix on CIDR input; normalise the address half only.
-  function _canonicalBanEntry(s) {
-    const raw = String(s || '').trim();
-    const slash = raw.indexOf('/');
-    if (slash === -1) return normalizeIp(raw);
-    return normalizeIp(raw.slice(0, slash)) + '/' + parseInt(raw.slice(slash + 1), 10);
-  }
-
-  socket.on('ban-ip', (data) => {
-    if (!data || typeof data !== 'object') return;
-    if (!_canBanIp()) return socket.emit('error-msg', 'You don\'t have permission to ban IPs');
-    const input = typeof data.ip === 'string' ? data.ip.trim() : '';
-    if (!isValidIpOrCidr(input)) return socket.emit('error-msg', 'Invalid IP address or CIDR range');
-    const ip = _canonicalBanEntry(input);
-    const refusal = _ipBanRefusal(ip);
-    if (refusal) return socket.emit('error-msg', refusal);
-    if (_ipBanHeldAbove(ip)) return socket.emit('error-msg', 'That IP ban was placed by an admin or by someone of equal or higher rank');
-    const reason = typeof data.reason === 'string' ? data.reason.trim().slice(0, 200) : '';
-    try {
-      db.prepare('INSERT OR REPLACE INTO ip_bans (ip, banned_by, reason) VALUES (?, ?, ?)').run(ip, socket.user.id, reason);
-      _invalidateIpCache();
-      // Disconnect any live sockets coming from that address. Compared through
-      // ipMatches so a /64 ban actually sweeps everyone inside it, and so a
-      // ban on "1.2.3.4" still matches the "::ffff:1.2.3.4" a dual-stack
-      // listener reports. The old identity check on handshake.address missed
-      // both cases, leaving banned clients connected until they reloaded.
-      const { ipMatches, socketClientIp } = require('../clientIp');
-      for (const [, s] of io.sockets.sockets) {
-        try {
-          if (ipMatches(socketClientIp(s), ip)) { s.emit('banned', { reason }); s.disconnect(true); }
-        } catch (err) {
-          // Keep sweeping the rest. This client may stay connected until it
-          // reloads; the ban still blocks its next connection.
-          console.warn('ban-ip: could not check or disconnect a socket:', err.message);
-        }
-      }
-      socket.emit('error-msg', `Banned IP ${ip}`);
-      _audit({ actor: socket.user, action: 'ip_ban',
-        target_type: 'ip', target_id: null, target_name: ip,
-        details: { reason } });
-    } catch (err) {
-      console.error('IP ban error:', err);
-      socket.emit('error-msg', 'Failed to ban IP');
-    }
-  });
-
-  socket.on('unban-ip', (data) => {
-    if (!data || typeof data !== 'object') return;
-    if (!_canBanIp()) return socket.emit('error-msg', 'You don\'t have permission to unban IPs');
-    const raw = typeof data.ip === 'string' ? data.ip.trim() : '';
-    if (!raw) return;
-    // Try the canonical form first, then the literal string, so entries stored
-    // by older versions (pre-normalisation) can still be lifted from the UI.
-    const ip = _canonicalBanEntry(raw);
-    if (!socket.user.isAdmin) {
-      const placed = db.prepare('SELECT banned_by FROM ip_bans WHERE ip = ? OR ip = ?').get(ip, raw);
-      if (placed && placed.banned_by && placed.banned_by !== socket.user.id) {
-        const banner = db.prepare('SELECT is_admin FROM users WHERE id = ?').get(placed.banned_by);
-        if (banner && banner.is_admin) return socket.emit('error-msg', 'You can\'t undo an IP ban placed by an admin');
-        if (getUserEffectiveLevel(placed.banned_by) >= getUserEffectiveLevel(socket.user.id)) {
-          return socket.emit('error-msg', 'You can\'t undo an IP ban placed by someone of equal or higher rank');
-        }
-      }
-    }
-    try {
-      let info = db.prepare('DELETE FROM ip_bans WHERE ip = ?').run(ip);
-      if (info.changes === 0 && raw !== ip) info = db.prepare('DELETE FROM ip_bans WHERE ip = ?').run(raw);
-      _invalidateIpCache();
-      if (info.changes > 0) {
-        socket.emit('error-msg', `Unbanned IP ${ip}`);
-        _audit({ actor: socket.user, action: 'ip_unban',
-          target_type: 'ip', target_id: null, target_name: ip });
-      }
-      // Re-emit refreshed list
-      const rows = db.prepare('SELECT b.ip, b.reason, b.created_at, COALESCE(u.display_name, u.username) as banned_by_name FROM ip_bans b LEFT JOIN users u ON b.banned_by = u.id ORDER BY b.created_at DESC').all();
-      rows.forEach(r => { r.created_at = utcStamp(r.created_at); });
-      socket.emit('ip-ban-list', rows);
-    } catch (err) {
-      console.error('IP unban error:', err);
-      socket.emit('error-msg', 'Failed to unban IP');
-    }
-  });
-
-  socket.on('get-ip-bans', () => {
-    if (!_canBanIp()) return socket.emit('ip-ban-list', []);
-    const rows = db.prepare(`
-      SELECT b.ip, b.reason, b.created_at,
-             COALESCE(u.display_name, u.username) as banned_by_name
-      FROM ip_bans b LEFT JOIN users u ON b.banned_by = u.id
-      ORDER BY b.created_at DESC
-    `).all();
-    rows.forEach(r => { r.created_at = utcStamp(r.created_at); });
-    socket.emit('ip-ban-list', rows);
   });
 };
 
