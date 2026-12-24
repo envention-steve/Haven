@@ -106,8 +106,9 @@ async function startServer(kind, t) {
     const user = await db.prepare("INSERT INTO users (username, password_hash, is_admin) VALUES (?, 'fixture', ?) RETURNING id, username").get(username, isAdmin ? 1 : 0);
     return { ...user, token: jwt.sign({ id: user.id, username, pwv: 1 }, JWT_SECRET) };
   }
-  async function connect(token) {
-    const socket = io(base, { autoConnect: false, auth: { token }, transports: ['websocket'], forceNew: true, reconnection: false });
+  // `options` go to the client, such as extraHeaders for the address it says it comes from.
+  async function connect(token, options = {}) {
+    const socket = io(base, { autoConnect: false, auth: { token }, transports: ['websocket'], forceNew: true, reconnection: false, ...options });
     sockets.push(socket);
     const session = packet(socket, 'session-info');
     socket.connect();
