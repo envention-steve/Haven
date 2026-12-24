@@ -76,6 +76,15 @@ class PostgresDatabase {
     this._pool = pool || null;
     this._closed = false;
     this._closing = null;
+    this._committed = null; // inside a transaction: what to do once it is saved
+    this.onAudit = null; // hears the id of each audit log entry once it is saved
+  }
+
+  // Runs fn once the transaction this belongs to has committed, never if it
+  // rolls back. Outside a transaction every write is already saved.
+  afterCommit(fn) {
+    if (this._committed) this._committed.push(fn);
+    else fn();
   }
 
   _getPool() {
@@ -138,15 +147,23 @@ class PostgresDatabase {
 
   async withTransaction(fn) {
     if (this._transactionClient) throw new Error('Nested PostgreSQL transactions are not supported');
+    const { result, committed } = await this._transact(fn);
+    for (const then of committed) then();
+    return result;
+  }
+
+  async _transact(fn) {
     const client = await this._getPool().connect();
     const tx = new PostgresDatabase({ pool: client });
     tx._transactionClient = true;
+    tx._committed = [];
+    tx.onAudit = this.onAudit;
     let rollbackError;
     try {
       await client.query('BEGIN');
       const result = await fn(tx);
       await client.query('COMMIT');
-      return result;
+      return { result, committed: tx._committed };
     } catch (err) {
       try { await client.query('ROLLBACK'); } catch (failure) { rollbackError = failure; }
       throw err;

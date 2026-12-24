@@ -32,11 +32,13 @@ async function writeAudit(db, { actor, action, target_type, target_id, target_na
     }
     const withCase = caseId != null && (details == null || (typeof details === 'object' && !Array.isArray(details)))
       ? { ...details, caseId } : details;
-    await db.prepare(`
+    const entry = await db.prepare(`
       INSERT INTO audit_log (actor_id, actor_username, action, target_type, target_id, target_name, details)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(actorId, actor?.username || actorName, action, target_type || null, target_id ?? null, targetName,
+      VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
+    `).get(actorId, actor?.username || actorName, action, target_type || null, target_id ?? null, targetName,
       withCase == null ? null : JSON.stringify(withCase).slice(0, 4000));
+    // Whoever follows the log (src/auditStream.js) hears of it once it is saved.
+    if (db.onAudit) db.afterCommit(() => db.onAudit(entry.id));
   });
 }
 

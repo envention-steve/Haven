@@ -112,6 +112,19 @@ test('transactions pin all awaited queries to one client and release it on commi
   assert.deepEqual(clients[1].releases, [undefined]);
 });
 
+test('afterCommit runs once the transaction is saved, and never when it is rolled back', async () => {
+  const order = [];
+  const db = new PostgresDatabase({ pool: {
+    async connect() { return { async query(sql) { order.push(sql); return { rows: [] }; }, release() { order.push('released'); } }; },
+  } });
+  await db.withTransaction(async tx => { tx.afterCommit(() => order.push('told')); });
+  assert.deepEqual(order, ['BEGIN', 'COMMIT', 'released', 'told']);
+  await assert.rejects(db.withTransaction(async tx => { tx.afterCommit(() => order.push('told')); throw new Error('no'); }), /no/);
+  assert.equal(order.filter(step => step === 'told').length, 1);
+  db.afterCommit(() => order.push('at once'));
+  assert.equal(order.at(-1), 'at once');
+});
+
 test('a failed rollback discards its client and preserves the original error', async () => {
   const failure = new Error('original query failure');
   const rollback = new Error('connection lost');

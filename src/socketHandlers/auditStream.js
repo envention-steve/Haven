@@ -13,18 +13,21 @@
 // audit-log-unsubscribed { reason } says the bot was dropped, which happens
 // when it can no longer read the log or its switch was turned off.
 
+const { runSync, runAsync } = require('../db/transactionSteps');
+
 const MAX_ACTIONS = 200;
 
-module.exports = function register(socket, ctx) {
-  const { auditStream } = ctx;
+module.exports = function register(socket, ctx, on = socket.on.bind(socket)) {
+  const { db, auditStream } = ctx;
+  const run = db.kind === 'postgres' ? runAsync : runSync;
   const reply = (cb) => (typeof cb === 'function' ? cb : () => {});
 
-  socket.on('subscribe-audit-log', (data, callback) => {
+  on('subscribe-audit-log', (data, callback) => run(function* () {
     // emit('subscribe-audit-log', cb) with no data puts the callback first.
     if (typeof data === 'function') { callback = data; data = undefined; }
     const done = reply(callback);
     if (!socket.user) return;
-    const why = auditStream.refusal(socket);
+    const why = yield auditStream.refusal(socket);
     if (why) return done({ error: why });
 
     let actions = null;
@@ -37,15 +40,15 @@ module.exports = function register(socket, ctx) {
       actions = new Set(asked);
     }
     try {
-      done({ ok: true, lastId: auditStream.subscribe(socket, actions) });
+      done({ ok: true, lastId: yield auditStream.subscribe(socket, actions) });
     } catch (err) {
       console.warn('[audit-stream] subscribe failed:', err.message);
       auditStream.unsubscribe(socket);
       done({ error: 'Could not follow the audit log' });
     }
-  });
+  }()));
 
-  socket.on('unsubscribe-audit-log', (data, callback) => {
+  on('unsubscribe-audit-log', (data, callback) => {
     auditStream.unsubscribe(socket);
     reply(typeof data === 'function' ? data : callback)({ ok: true });
   });

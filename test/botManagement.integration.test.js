@@ -5,7 +5,6 @@
 // moment it is replaced, and who may follow the audit log.
 
 const assert = require('node:assert/strict');
-const { once } = require('node:events');
 const { setTimeout: wait } = require('node:timers/promises');
 const { io } = require('socket.io-client');
 const { onBothServers, packet, emit } = require('./bothServers');
@@ -24,6 +23,7 @@ async function signIn(socket, token) {
   client.connect();
   return info;
 }
+const cutOff = socket => packet(socket, 'disconnect');
 async function refused(socket, token) {
   const { client, refused: why } = await signIn(socket, token);
   client.disconnect();
@@ -67,8 +67,9 @@ async function staff({ db, account, connect }) {
 onBothServers('making a bot takes Manage Bots and a free, allowed name', async (t, server) => {
   const { db } = server;
   const { manager, bob, A, M, B } = await staff(server);
-  await db.prepare("INSERT INTO channels (name, code) VALUES ('open', 'aa00aa01')").run();
-  await db.prepare("INSERT INTO channels (name, code, is_private) VALUES ('closed', 'aa00aa02', 1)").run();
+  const open = await db.prepare("INSERT INTO channels (name, code) VALUES ('open', 'aa00aa01') RETURNING id").get();
+  const closed = await db.prepare("INSERT INTO channels (name, code, is_private) VALUES ('closed', 'aa00aa02', 1) RETURNING id").get();
+  await db.prepare("UPDATE server_settings SET value = ? WHERE key = 'default_join_channels'").run(JSON.stringify([open.id, closed.id]));
   await db.prepare("INSERT INTO channels (name, code, show_welcome) VALUES ('hello', 'aa00aa03', 1)").run();
   await db.prepare("INSERT INTO server_settings (key, value) VALUES ('welcome_message', 'Hi {user}') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
   await db.prepare("INSERT INTO server_settings (key, value) VALUES ('blocked_name_words', 'badword') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
@@ -95,10 +96,10 @@ onBothServers('making a bot takes Manage Bots and a free, allowed name', async (
     id: made.bot.id, name: 'helper', avatar: null, disabled: false, madeBy: { id: manager.id, name: 'manager' }, creators: [],
     editCreators: true, hasMessages: false, canDelete: true, auditStream: false, canAuditStream: false,
   });
-  // The roles and open channels a new member gets, without the welcome post.
+  // The roles and default channels a new member gets, without the welcome post.
   assert.ok(await db.prepare('SELECT 1 FROM user_roles WHERE user_id = ? AND role_id = ?').get(made.bot.id, auto));
   const rooms = await db.prepare('SELECT c.name FROM channel_members cm JOIN channels c ON c.id = cm.channel_id WHERE cm.user_id = ? ORDER BY c.name').all(made.bot.id);
-  assert.deepEqual(rooms.map(room => room.name), ['hello', 'open']);
+  assert.deepEqual(rooms.map(room => room.name), ['open']);
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM messages').get()).n, 0);
 
   // Two at once for one name: one bot.
@@ -113,6 +114,10 @@ onBothServers('making a bot takes Manage Bots and a free, allowed name', async (
   assert.equal(log[0].target_name, 'helper');
   assert.equal(log[0].actor_id, manager.id);
   for (const text of [list, JSON.stringify(log)]) assert.ok(!text.includes(made.token) && !/token/i.test(text));
+
+  // The admin's name stays reserved when nobody has it any more.
+  await db.prepare("UPDATE users SET username = 'owner' WHERE username = 'admin'").run();
+  assert.deepEqual(await ask(M, 'create-bot', { name: 'Admin' }), { error: 'That name is already taken on this server' });
 });
 
 onBothServers('only the admin, a Bot Manager and its creators manage a bot, and never one above them', async (t, server) => {
@@ -181,7 +186,9 @@ onBothServers('only the admin, a Bot Manager and its creators manage a bot, and 
   assert.ok((await ask(A, 'get-bots', {})).bots.some(b => b.id === botId && b.canDelete));
   await db.prepare('DELETE FROM user_roles WHERE role_id = ?').run(high);
   await db.prepare('UPDATE users SET is_admin = 1 WHERE id = ?').run(botId);
+  const top = await role(db, 'Top', 100, [], [manager.id]);
   for (const socket of [B, M]) await shutOut(socket);
+  await db.prepare('DELETE FROM user_roles WHERE role_id = ?').run(top);
   await db.prepare('UPDATE users SET is_admin = 0 WHERE id = ?').run(botId);
 
   // Off the list, and it is not theirs any more. Whoever made one keeps it.
@@ -214,7 +221,7 @@ onBothServers('a bot signs in with its newest token only, until it is disabled o
   const { message } = await heard;
 
   // A new token cuts every connection made with the old one.
-  const cut = [once(first, 'disconnect')];
+  const cut = [cutOff(first)];
   const fresh = await ask(M, 'regenerate-bot-token', { botId });
   await Promise.all(cut);
   assert.ok(fresh.token && fresh.token !== made.token);
@@ -223,7 +230,7 @@ onBothServers('a bot signs in with its newest token only, until it is disabled o
 
   // Disabled, it is cut off and refused; enabled, the same token works.
   const [one, two] = [await connect(fresh.token), await connect(fresh.token)];
-  const gone = [once(one, 'disconnect'), once(two, 'disconnect')];
+  const gone = [cutOff(one), cutOff(two)];
   assert.deepEqual(await ask(M, 'set-bot-disabled', { botId, disabled: true }), { success: true, disabled: true });
   await Promise.all(gone);
   assert.ok(await refused(A, fresh.token));
@@ -243,6 +250,8 @@ onBothServers('a bot signs in with its newest token only, until it is disabled o
   await listed;
   assert.ok(await emit(R, 'get-channels', 'channels-list'));
   assert.equal(await refused(A, fresh.token), null);
+  const personas = await fetch(A.io.uri + '/api/personas', { headers: { Authorization: `Bearer ${fresh.token}` } });
+  assert.equal(personas.status, 200);
 
   // It has posted, so only the admin deletes it, and its messages go with it,
   // except a protected one.
@@ -250,7 +259,7 @@ onBothServers('a bot signs in with its newest token only, until it is disabled o
   assert.deepEqual(await ask(M, 'delete-bot', { botId }), { error: 'This bot has posted messages, so only the admin can delete it' });
   const mine = (await ask(M, 'get-bots', {})).bots.find(b => b.id === botId);
   assert.deepEqual([mine.hasMessages, mine.canDelete], [true, false]);
-  const ended = once(R, 'disconnect');
+  const ended = cutOff(R);
   assert.deepEqual(await ask(A, 'delete-bot', { botId }), { success: true });
   await ended;
   assert.ok(await refused(A, fresh.token));
@@ -259,6 +268,17 @@ onBothServers('a bot signs in with its newest token only, until it is disabled o
   assert.equal((await db.prepare('SELECT user_id FROM messages WHERE id = ?').get(kept.id)).user_id, null);
   assert.equal((await db.prepare('SELECT reason FROM deleted_users WHERE username = ?').get('helper_two')).reason, 'Bot deleted');
   assert.deepEqual(JSON.parse((await audits(db, 'bot_delete'))[0].details), { messagesCleared: true });
+  // A message still being saved counts as posted.
+  if (db.kind === 'postgres') {
+    let answer;
+    await db.withTransaction(async tx => {
+      await tx.prepare("INSERT INTO messages (channel_id, user_id, content) VALUES (?, ?, 'just now')").run(channel.id, other.id);
+      answer = ask(M, 'delete-bot', { botId: other.id });
+      await wait(300);
+    });
+    assert.deepEqual(await answer, { error: 'This bot has posted messages, so only the admin can delete it' });
+    await db.prepare('DELETE FROM messages WHERE user_id = ?').run(other.id);
+  }
   // One that never posted, a Bot Manager deletes.
   assert.deepEqual(await ask(M, 'delete-bot', { botId: other.id }), { success: true });
   assert.ok(manager.id);

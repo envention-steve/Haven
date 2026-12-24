@@ -99,7 +99,7 @@ const registerChannelMerge = require('./channelMerge');
 const registerMessageNsfw = require('./messageNsfw');
 const registerBlockedNames = require('./blockedNames');
 const registerAuditStream = require('./auditStream');
-const { createAuditStream } = require('../auditStream');
+const { createAuditStream, createStreamCheck } = require('../auditStream');
 const registerMessageLog = require('./messageLog');
 const registerMessageStats = require('./messageStats');
 const { createMessageLog } = require('../messageLog');
@@ -157,32 +157,14 @@ function setupSocketHandlers(io, db, opts = {}) {
     parseRoleGate, roleGateAllows, getUserUploadMb, syncRoleGateMemberships
   } = createPermissions(db);
 
+  // Turns a bot's stream switch off once it may not read the audit log.
+  const checkBotAuditStream = createStreamCheck({ db, io, userHasPermission, logAudit, streams: () => [auditStream, messageLog] });
   // Bot accounts that follow the audit log live (src/auditStream.js).
   const auditStream = createAuditStream({ db, userHasPermission, onLost: checkBotAuditStream });
   // And to the Events channel, when the admin picked one (src/auditEvents.js).
   const auditEvents = createAuditEvents({ db, io, getUserHighestRole });
   // And that hear of deleted and edited messages (src/messageLog.js).
   const messageLog = createMessageLog({ db, userHasPermission, roleGateAllows, onLost: checkBotAuditStream });
-
-  // A bot with "Stream audit log events" on that no longer has View Audit
-  // Logs has the switch turned off at once and is dropped from both streams.
-  // Runs whenever someone's roles or permissions change, and when a stream
-  // finds the permission gone.
-  function checkBotAuditStream(userId) {
-    try {
-      const row = db.prepare('SELECT username, is_admin, bot_audit_stream FROM users WHERE id = ? AND is_bot = 1').get(userId);
-      if (!row || !row.bot_audit_stream || row.is_admin || userHasPermission(userId, 'view_audit_log')) return;
-      db.prepare('UPDATE users SET bot_audit_stream = 0 WHERE id = ?').run(userId);
-      const reason = 'Stream audit log events was turned off: this bot no longer has View Audit Log';
-      auditStream.dropUser(userId, reason);
-      messageLog.dropUser(userId, reason);
-      logAudit({ actor: null, action: 'bot_audit_stream_off', target_type: 'user', target_id: userId, target_name: row.username,
-        details: { reason: 'lost View Audit Log' } });
-      io.except('bot-sockets').emit('bots-changed');
-    } catch (err) {
-      console.warn('[bots] stream check failed:', err.message);
-    }
-  }
 
   const { getEnrichedChannels, getEnrichedChannelsAsync } = createChannelLists({
     db, userHasPermission, roleGateAllows, getUserEffectiveLevel

@@ -10,6 +10,7 @@ const forumUnread = require('../forumUnread');
 const { unreadMentionsQuery } = require('../mentionFilter');
 const automod = require('../automod');
 const { latestByChannelSql } = require('../db/readPositions');
+const { runSync } = require('../db/transactionSteps');
 const createPermissions = require('./permissions');
 const createAsyncPermissions = require('./asyncPermissions');
 
@@ -23,10 +24,10 @@ const OPEN_PARENT = `(parent_channel_id IS NULL OR parent_channel_id IN (
 // join channels, or every open channel when none are set. Never a channel
 // whose code is hidden. Returns how many it joined. Also used for a new bot
 // account (socketHandlers/botAccounts.js).
-function joinDefaultChannels(db, userId) {
+function* joinDefaultSteps(db, userId) {
   let targetRows = [];
   try {
-    const djc = db.prepare("SELECT value FROM server_settings WHERE key = 'default_join_channels'").get();
+    const djc = yield db.prepare("SELECT value FROM server_settings WHERE key = 'default_join_channels'").get();
     const parsed = djc && djc.value ? JSON.parse(djc.value) : [];
     const ids = Array.isArray(parsed)
       ? parsed.map(n => parseInt(n, 10)).filter(n => Number.isInteger(n) && n > 0)
@@ -34,7 +35,7 @@ function joinDefaultChannels(db, userId) {
 
     if (ids.length > 0) {
       const ph = ids.map(() => '?').join(',');
-      targetRows = db.prepare(
+      targetRows = yield db.prepare(
         `SELECT id FROM channels WHERE is_dm = 0 AND is_private = 0 AND (code_visibility IS NULL OR code_visibility != 'private') AND ${OPEN_PARENT} AND id IN (${ph})`
       ).all(...ids);
     }
@@ -43,15 +44,16 @@ function joinDefaultChannels(db, userId) {
   }
 
   if (targetRows.length === 0) {
-    targetRows = db.prepare(
+    targetRows = yield db.prepare(
       `SELECT id FROM channels WHERE is_dm = 0 AND is_private = 0 AND (code_visibility IS NULL OR code_visibility != 'private') AND ${OPEN_PARENT} ORDER BY position, name`
     ).all();
   }
 
-  const insertMember = db.prepare('INSERT OR IGNORE INTO channel_members (channel_id, user_id) VALUES (?, ?)');
-  for (const row of targetRows) insertMember.run(row.id, userId);
+  const insertMember = db.prepare('INSERT INTO channel_members (channel_id, user_id) VALUES (?, ?) ON CONFLICT DO NOTHING');
+  for (const row of targetRows) yield insertMember.run(row.id, userId);
   return targetRows.length;
 }
+const joinDefaultChannels = (db, userId) => runSync(joinDefaultSteps(db, userId));
 
 module.exports = function createChannelLists({ db, userHasPermission, roleGateAllows, getUserEffectiveLevel = createPermissions(db).getUserEffectiveLevel }) {
   function getChannelRows(userId, isAdmin) {
@@ -613,3 +615,4 @@ module.exports = function createChannelLists({ db, userHasPermission, roleGateAl
   return { getEnrichedChannels, getEnrichedChannelsAsync };
 };
 module.exports.joinDefaultChannels = joinDefaultChannels;
+module.exports.joinDefaultSteps = joinDefaultSteps;

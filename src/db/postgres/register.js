@@ -60,7 +60,7 @@ async function grantAdminRole(tx, userId) {
   await tx.prepare('INSERT INTO user_roles (user_id, role_id, channel_id, granted_by) VALUES (?, ?, NULL, ?) ON CONFLICT DO NOTHING').run(userId, roleId, userId);
 }
 
-async function provision(tx, userId, username) {
+async function provision(tx, userId, username, { welcome = true } = {}) {
   // Nothing posted before they arrived is unread for them (src/auth.js).
   await seedJoinBaseline(tx, userId);
   const roles = await tx.prepare("SELECT id, link_channel_access FROM roles WHERE auto_assign = 1 AND scope = 'server'").all();
@@ -72,6 +72,8 @@ async function provision(tx, userId, username) {
         ON CONFLICT DO NOTHING`).run(userId, role.id);
     }
   }
+  // A new bot is not greeted.
+  if (!welcome) return [];
   const row = await tx.prepare("SELECT value FROM server_settings WHERE key = 'welcome_message'").get();
   const template = row && typeof row.value === 'string' ? row.value.trim() : '';
   const events = [];
@@ -152,4 +154,4 @@ async function registerPostgres(req, res, options) {
   }
 }
 
-module.exports = { registerPostgres, grantAdminRole };
+module.exports = { registerPostgres, grantAdminRole, provision };

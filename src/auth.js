@@ -1723,9 +1723,9 @@ function revokeSessions(userId) {
 // password version on, so any token handed out before stops working. It
 // never expires: the bot runs unattended, and regenerating or disabling it
 // is how access is taken away.
-function issueBotToken(db, bot) {
-  const pwv = (db.prepare('SELECT password_version FROM users WHERE id = ?').get(bot.id)?.password_version || 1) + 1;
-  db.prepare('UPDATE users SET password_version = ? WHERE id = ?').run(pwv, bot.id);
+// Steps for either database: use the token only once they are saved.
+function* issueBotToken(db, bot) {
+  const { password_version: pwv } = yield db.prepare('UPDATE users SET password_version = COALESCE(password_version, 1) + 1 WHERE id = ? RETURNING password_version').get(bot.id);
   _forgetPwv(bot.id);
   return jwt.sign({ id: bot.id, username: bot.username, isAdmin: false, displayName: bot.username, pwv, bot: true }, JWT_SECRET);
 }

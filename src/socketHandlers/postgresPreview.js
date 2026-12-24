@@ -14,6 +14,10 @@ const { createPostgresMessageActions } = require('./postgresMessageActions');
 const { createPostgresThreads, historyThreads } = require('./postgresThreads');
 const { createPostgresPresence, channelMembers } = require('./postgresPresence');
 const { registerGroupDms } = require('./groupDms');
+const registerBotAccounts = require('./botAccounts');
+const registerAuditStream = require('./auditStream');
+const { createAuditStream, createStreamCheck } = require('../auditStream');
+const { isBotCreatorSteps } = require('../botAccounts');
 const registerProfiles = require('./profiles');
 const registerPreferences = require('./preferences');
 const registerEncryptionKeys = require('./encryptionKeys');
@@ -48,6 +52,19 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
   const readPositions = createReadPositions(db);
   const presence = createPostgresPresence(io, db, permissions);
   const logAudit = entry => writeAudit(db, entry);
+  // Bot accounts that follow the audit log live. Every entry is sent on once
+  // the transaction that wrote it is saved.
+  const auditStream = createAuditStream({
+    db, userHasPermission: permissions.userHasPermission, onLost: userId => checkBotAuditStream(userId),
+    signedIn: async socket => {
+      const account = await currentAccount(socket);
+      if (account) socket.user.isAdmin = !!account.is_admin;
+      return account;
+    },
+  });
+  const checkBotAuditStream = createStreamCheck({ db, io, userHasPermission: permissions.userHasPermission, logAudit, streams: () => [auditStream] });
+  db.onAudit = auditStream.publish;
+  const botAccounts = { io, db, auditStream, botChanges: new Map(), refreshMember: id => presence.refreshUser(id) };
   const posting = createPostgresPosting(io, db, readPositions, channelMembers);
   const messageActions = createPostgresMessageActions(io, db, channelMembers);
   const threads = createPostgresThreads(io, db, posting, channelMembers);
@@ -148,13 +165,15 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
       const decoded = await verifyTokenAsync(socket.handshake.auth?.token, { allowBanned: true });
       if (!decoded) return next(new Error('Invalid token'));
       const row = await db.prepare('SELECT * FROM users WHERE id = ?').get(decoded.id);
-      if (!row || row.username !== decoded.username) return next(new Error('Session expired'));
+      // A bot keeps its token through a rename (src/botAccounts.js).
+      if (!row || (!row.is_bot && row.username !== decoded.username)) return next(new Error('Session expired'));
       if (await db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(decoded.id)) return next(new Error('You have been banned from this server'));
       const status = await presence.statusOnConnect(row.id);
       socket.sessionToken = socket.handshake.auth.token;
       socket.user = {
         id: row.id, username: row.username, displayName: row.display_name || row.username,
         isAdmin: !!row.is_admin, isGuest: !!row.is_guest, pwv: row.password_version || 1,
+        botAccount: !!row.is_bot,
         avatar: row.avatar || null, avatar_shape: row.avatar_shape || 'circle',
         border: row.border || null, borderTransform: parseBorderTransform(row.border_transform),
         animate_profile: row.animate_profile || 'trigger', ...status,
@@ -170,8 +189,8 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
   });
 
   async function currentAccount(socket) {
-    const account = await db.prepare('SELECT username, is_admin FROM users WHERE id = ?').get(socket.user.id);
-    if (!account || account.username !== socket.user.username || !await verifyTokenAsync(socket.sessionToken) ||
+    const account = await db.prepare('SELECT username, is_admin, is_bot FROM users WHERE id = ?').get(socket.user.id);
+    if (!account || (!account.is_bot && account.username !== socket.user.username) || !await verifyTokenAsync(socket.sessionToken) ||
         await db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(socket.user.id)) return null;
     return account;
   }
@@ -392,6 +411,8 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
       socket.emit('message-history', { channelCode: ch.code, messages: after ? messages : messages.reverse(), lastReadMessageId: read?.last_read_message_id || 0, pinnedCount: pinned.n });
     });
     registerGroupDms(socket, on, { io, db, state: groupState, broadcastChannelLists, logAudit });
+    registerBotAccounts(socket, botAccounts, on);
+    registerAuditStream(socket, { db, auditStream }, on);
     registerProfiles(socket, profiles, on);
     registerPreferences(socket, { db }, on);
     registerEncryptionKeys(socket, { io, db }, on);
@@ -430,6 +451,7 @@ function setupPostgresPreview(io, db, { isIpBanned = () => false } = {}) {
       const row = await db.prepare('SELECT official_mode FROM users WHERE id = ?').get(user.id);
       socket.emit('session-info', {
         ...user, avatarShape: user.avatar_shape, animateProfile: user.animate_profile,
+        botCreator: await runAsync(isBotCreatorSteps(db, user.id)),
         roles, effectiveLevel: await permissions.getUserEffectiveLevel(user.id),
         permissions: await permissions.getUserPermissions(user.id), globalPermissions: await permissions.getUserGlobalPermissions(user.id),
         nicknames: Object.fromEntries(nicknames.map(r => [r.target_id, r.nickname])),

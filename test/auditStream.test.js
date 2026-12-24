@@ -11,7 +11,8 @@ const Database = require('better-sqlite3');
 
 const { createAuditStream, hideChannelCodes, isNoteAbout } = require('../src/auditStream');
 
-function setup() {
+// pg: answer each query later, as the PostgreSQL driver does.
+function setup({ pg = false, signedIn } = {}) {
   const db = new Database(':memory:');
   db.exec(`CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     actor_id INTEGER, actor_username TEXT, action TEXT NOT NULL, target_type TEXT, target_id INTEGER, target_name TEXT, details TEXT);
@@ -19,7 +20,12 @@ function setup() {
       is_bot INTEGER DEFAULT 0, bot_audit_stream INTEGER DEFAULT 0)`);
   const allowed = new Set();
   const lost = [];
-  const stream = createAuditStream({ db, userHasPermission: (id, p) => p === 'view_audit_log' && allowed.has(id), onLost: (id) => lost.push(id) });
+  const later = (sql) => {
+    const query = db.prepare(sql);
+    return Object.fromEntries(['get', 'all', 'run'].map(how => [how, async (...args) => query[how](...args)]));
+  };
+  const stream = createAuditStream({ db: pg ? { kind: 'postgres', prepare: later } : db, signedIn,
+    userHasPermission: (id, p) => p === 'view_audit_log' && allowed.has(id), onLost: (id) => lost.push(id) });
   const insert = (action, { target_id = null, target_name = null, details = null } = {}) => {
     const info = db.prepare('INSERT INTO audit_log (action, target_id, target_name, details) VALUES (?, ?, ?, ?)')
       .run(action, target_id, target_name, details);
@@ -41,6 +47,7 @@ function fakeSocket(id, { botAccount = true, isAdmin = false } = {}) {
 }
 
 const tick = () => new Promise(res => setImmediate(res));
+const settled = () => new Promise(res => setTimeout(res, 20));
 const entries = (s) => s.got.filter(([ev]) => ev === 'audit-entry').map(([, row]) => row);
 
 test('rows go out in order with a UTC time, only the actions asked for', async () => {
@@ -107,6 +114,42 @@ test('a bot gets no note about itself, and is dropped once it cannot read the lo
   assert.equal(bot.got.at(-1)[0], 'audit-log-unsubscribed');
   assert.equal(stream.has(bot), false);
   assert.deepEqual(lost, [7], 'the switch is told to go off');
+});
+
+test('on PostgreSQL rows go out in the order they were saved, each once', async () => {
+  const { db, stream, insert, allowed } = setup({ pg: true });
+  addBot(db, 7);
+  allowed.add(7);
+  const bot = fakeSocket(7);
+  assert.equal(await stream.subscribe(bot, null), 0);
+  db.prepare("INSERT INTO audit_log (id, action) VALUES (2, 'late'), (3, 'early')").run();
+  stream.publish(3);
+  stream.publish(2);
+  stream.publish(99); // no such row
+  insert('user_note', { target_id: 7 });
+  await settled();
+  assert.deepEqual(entries(bot).map(r => r.id), [3, 2]);
+});
+
+test('on PostgreSQL a bot dropped, or signed out, while a row is on its way does not get it', async () => {
+  let standing = async () => true;
+  const { db, stream, insert, allowed } = setup({ pg: true, signedIn: () => standing() });
+  addBot(db, 7);
+  allowed.add(7);
+  const bot = fakeSocket(7);
+  await stream.subscribe(bot, null);
+  // Its switch goes off between the checks and the sending.
+  standing = async () => { stream.dropUser(7, 'off'); return true; };
+  insert('user_ban');
+  await settled();
+  assert.deepEqual(bot.got, [['audit-log-unsubscribed', { reason: 'off' }]]);
+
+  await stream.subscribe(bot, null);
+  standing = async () => false;
+  insert('user_ban');
+  await settled();
+  assert.equal(entries(bot).length, 0);
+  assert.equal(stream.has(bot), false);
 });
 
 test('only a bot that can read the log and has its switch on may follow it', () => {

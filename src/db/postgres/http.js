@@ -32,8 +32,9 @@ function installPostgresPreviewHttp(app) {
     try {
       const decoded = await verifyTokenAsync(req.headers.authorization?.split(' ')[1], { allowBanned: true });
       if (!decoded) return res.status(401).json({ error: 'Unauthorized' });
-      const account = await db.prepare('SELECT username, is_admin FROM users WHERE id = ?').get(decoded.id);
-      if (!account || account.username !== decoded.username) return res.status(401).json({ error: 'Unauthorized' });
+      const account = await db.prepare('SELECT username, is_admin, is_bot FROM users WHERE id = ?').get(decoded.id);
+      // A bot keeps its token through a rename (src/botAccounts.js).
+      if (!account || (!account.is_bot && account.username !== decoded.username)) return res.status(401).json({ error: 'Unauthorized' });
       if (await db.prepare('SELECT 1 FROM bans WHERE user_id = ?').get(decoded.id)) return res.status(403).json({ error: 'Forbidden' });
       req.postgresUser = { ...decoded, isAdmin: !!account.is_admin };
       if (route === '/api/ice-servers') return res.json({ iceServers: [] });

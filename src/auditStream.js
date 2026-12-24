@@ -10,11 +10,16 @@
 // Rows go out after the write that made them has finished, so a row from a
 // transaction that rolled back is never sent, and in id order with no repeats.
 // Both are checked again at every row: a bot that loses either is dropped
-// then and told why, and onLost hears of it so the switch goes off. A bot catches up on what it missed while
-// offline with get-audit-log { afterId }.
+// then and told why, and onLost hears of it so the switch goes off. A bot
+// catches up on what it missed while offline with get-audit-log { afterId }.
+//
+// On PostgreSQL the calls that read the database give promises, and rows go
+// out in the order they were saved: two people's changes can be saved in the
+// other order than they took their ids.
 
 const { utcStamp } = require('./socketHandlers/helpers');
-const { streamRefusal } = require('./botAccounts');
+const { streamRefusalSteps } = require('./botAccounts');
+const { runSync, runAsync } = require('./db/transactionSteps');
 
 // A row as stored, plus the name to show for the actor and a user target:
 // their display name while the account is here, else the stored username,
@@ -62,20 +67,25 @@ function isNoteAbout(row, userId) {
   try { return JSON.parse(row.details).type === 'note'; } catch { return false; }
 }
 
-function createAuditStream({ db, userHasPermission, onLost }) {
+// signedIn(socket): whether its session still stands. PostgreSQL passes it;
+// SQLite disconnects a socket in the same turn its session ends.
+function createAuditStream({ db, userHasPermission, onLost, signedIn }) {
+  const pg = db.kind === 'postgres';
+  const run = pg ? runAsync : runSync;
   const subscribers = new Map(); // socket → { actions: Set | null }
   let lastSent = 0;
+  let sending = Promise.resolve(); // one row at a time on PostgreSQL
 
   // Why this socket may not follow the log, or null when it may.
-  const refusal = (socket) => {
+  function* refusalSteps(socket) {
     if (!socket.user || !socket.user.botAccount) return 'Only bot accounts can follow the audit log';
     try {
-      return streamRefusal(db, userHasPermission, socket.user.id);
+      return yield* streamRefusalSteps(db, userHasPermission, socket.user.id);
     } catch (err) {
       console.warn('[audit-stream] permission check failed:', err.message);
       return 'Could not check this bot\'s permissions';
     }
-  };
+  }
 
   function drop(socket, reason) {
     subscribers.delete(socket);
@@ -84,17 +94,20 @@ function createAuditStream({ db, userHasPermission, onLost }) {
 
   // Only a row that is there moves lastSent on: SQLite can give the id of a
   // rolled-back row to the next insert, and that row must still go out.
-  function send(id) {
-    if (id <= lastSent || !subscribers.size) return;
-    const row = db.prepare(`${ROW_SELECT} WHERE a.id = ?`).get(id);
+  function* send(id) {
+    if ((!pg && id <= lastSent) || !subscribers.size) return;
+    const row = yield db.prepare(`${ROW_SELECT} WHERE a.id = ?`).get(id);
     if (!row) return;
     lastSent = id;
     row.created_at = utcStamp(row.created_at);
     let hidden = null;
-    for (const [socket, sub] of subscribers) {
-      if (!socket.connected) { subscribers.delete(socket); continue; }
-      const why = refusal(socket);
-      if (why) { drop(socket, why); onLost?.(socket.user.id); continue; }
+    for (const socket of [...subscribers.keys()]) {
+      if (!socket.connected || (signedIn && !(yield signedIn(socket)))) { subscribers.delete(socket); continue; }
+      const why = yield* refusalSteps(socket);
+      // Dropped or gone while that was checked.
+      const sub = subscribers.get(socket);
+      if (!sub) continue;
+      if (why) { drop(socket, why); yield onLost?.(socket.user.id); continue; }
       if (sub.actions && !sub.actions.has(row.action)) continue;
       if (isNoteAbout(row, socket.user.id)) continue;
       if (socket.user.isAdmin) socket.emit('audit-entry', row);
@@ -103,7 +116,7 @@ function createAuditStream({ db, userHasPermission, onLost }) {
   }
 
   return {
-    refusal,
+    refusal: socket => run(refusalSteps(socket)),
 
     // A bot whose switch went off, or that lost the permission: dropped now.
     dropUser(userId, reason) {
@@ -114,8 +127,13 @@ function createAuditStream({ db, userHasPermission, onLost }) {
     // around the write (if any) has committed or rolled back.
     publish(id) {
       if (!subscribers.size || !Number.isInteger(id)) return;
+      const failed = err => console.warn('[audit-stream] send failed:', err.message);
+      if (pg) { // called once the row is saved
+        sending = sending.then(() => runAsync(send(id))).catch(failed);
+        return;
+      }
       setImmediate(() => {
-        try { send(id); } catch (err) { console.warn('[audit-stream] send failed:', err.message); }
+        try { runSync(send(id)); } catch (err) { failed(err); }
       });
     },
 
@@ -123,8 +141,10 @@ function createAuditStream({ db, userHasPermission, onLost }) {
     // again replaces the list. Gives the newest row id at this moment.
     subscribe(socket, actions) {
       subscribers.set(socket, { actions });
-      const top = db.prepare('SELECT MAX(id) AS id FROM audit_log').get();
-      return top && top.id ? top.id : 0;
+      return run(function* () {
+        const top = yield db.prepare('SELECT MAX(id) AS id FROM audit_log').get();
+        return top && top.id ? top.id : 0;
+      }());
     },
 
     unsubscribe(socket) {
@@ -137,4 +157,27 @@ function createAuditStream({ db, userHasPermission, onLost }) {
   };
 }
 
-module.exports = { createAuditStream, hideChannelCodes, isNoteAbout, ROW_SELECT };
+// A bot with "Stream audit log events" on that no longer has View Audit Logs
+// has the switch turned off at once and is dropped from every stream. Runs
+// whenever someone's roles or permissions change, and when a stream finds the
+// permission gone. streams() gives the ones to drop it from.
+function createStreamCheck({ db, io, userHasPermission, logAudit, streams }) {
+  function* check(userId) {
+    try {
+      const row = yield db.prepare('SELECT username, is_admin, bot_audit_stream FROM users WHERE id = ? AND is_bot = 1').get(userId);
+      if (!row || !row.bot_audit_stream || row.is_admin || (yield userHasPermission(userId, 'view_audit_log'))) return;
+      const { changes } = yield db.prepare('UPDATE users SET bot_audit_stream = 0 WHERE id = ? AND bot_audit_stream = 1').run(userId);
+      if (!changes) return;
+      const reason = 'Stream audit log events was turned off: this bot no longer has View Audit Log';
+      for (const stream of streams()) stream.dropUser(userId, reason);
+      yield logAudit({ actor: null, action: 'bot_audit_stream_off', target_type: 'user', target_id: userId, target_name: row.username,
+        details: { reason: 'lost View Audit Log' } });
+      io.except('bot-sockets').emit('bots-changed');
+    } catch (err) {
+      console.warn('[bots] stream check failed:', err.message);
+    }
+  }
+  return userId => (db.kind === 'postgres' ? runAsync : runSync)(check(userId));
+}
+
+module.exports = { createAuditStream, createStreamCheck, hideChannelCodes, isNoteAbout, ROW_SELECT };
