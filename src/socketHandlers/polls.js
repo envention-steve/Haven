@@ -183,3 +183,4 @@ function register(socket, ctx, on = socket.on.bind(socket)) {
 module.exports = register;
 module.exports.decoratePolls = decoratePolls;
 module.exports.pingSafe = pingSafe;
+module.exports.pingSafeSteps = pingSafeSteps;
